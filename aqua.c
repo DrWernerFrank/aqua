@@ -3274,8 +3274,7 @@ static int latin_for_scan(const KEY_EVENT_RECORD *ke) {
         char ch = keys[i].ch;
         if (ch >= 'a' && ch <= 'z') {
             int shift = (ke->dwControlKeyState & SHIFT_PRESSED) != 0;
-            int caps  = (ke->dwControlKeyState & CAPSLOCK_ON) != 0;
-            if (shift != caps) ch = (char)(ch - 'a' + 'A');
+            if (shift) ch = (char)(ch - 'a' + 'A');
         }
         return ch;
     }
@@ -3303,6 +3302,9 @@ static int key_from_event(const KEY_EVENT_RECORD *ke) {
             break;
     }
     WCHAR u = ke->uChar.UnicodeChar;
+    if ((ke->dwControlKeyState & CAPSLOCK_ON) &&
+        ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z')))
+        u ^= 0x20;
     if (u > 0 && u < 0x80) return u;
     if (u >= 0x80) return latin_for_scan(ke);
     return -1;
