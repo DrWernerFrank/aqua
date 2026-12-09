@@ -20,7 +20,8 @@ if (-not (Test-Path $aquaExe) -or $args -contains "-Rebuild") {
         throw "gcc not found - install MinGW-w64 (e.g. winget install BrechtSanders.WinLibs.POSIX.UCRT)"
     }
     Write-Host "Building aqua.exe..."
-    & gcc -O2 -Wall -o $aquaExe (Join-Path $src "aqua.c") -lgdi32
+    & gcc -O2 -Wall -o $aquaExe (Join-Path $src "aqua.c") -lgdi32 -lruntimeobject -lole32 -luuid
+    if ($LASTEXITCODE -ne 0) { throw "Building aqua.exe failed." }
 }
 
 $aquaDir = Join-Path $programs "aqua"

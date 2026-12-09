@@ -7,9 +7,10 @@ VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null || echo v0.0.0)
 # The same source builds both ports; only the binary name differs.
 ifeq ($(OS),Windows_NT)
 BIN = aqua.exe
-LDLIBS += -lgdi32
+LDLIBS += -lgdi32 -lruntimeobject -lole32 -luuid
 else
 BIN = aqua
+LDLIBS += -ldl
 endif
 
 DISTDIR = dist/aqua-$(VERSION)-linux-$(ARCH)
@@ -17,12 +18,12 @@ DISTTGZ = $(DISTDIR).tar.gz
 
 all: $(BIN)
 
-$(BIN): aqua.c
+$(BIN): aqua.c media_linux.h
 	$(CC) $(CFLAGS) -o $(BIN) aqua.c $(LDLIBS)
 
 ifneq ($(OS),Windows_NT)
-tests/test_aqua: tests/test_aqua.c aqua.c
-	$(CC) $(CFLAGS) -o tests/test_aqua tests/test_aqua.c
+tests/test_aqua: tests/test_aqua.c aqua.c media_linux.h
+	$(CC) $(CFLAGS) -o tests/test_aqua tests/test_aqua.c $(LDLIBS)
 
 test: tests/test_aqua
 	./tests/test_aqua
@@ -32,8 +33,8 @@ test: tests/test_aqua
 dist: $(BIN) tests/test_aqua
 	rm -rf "$(DISTDIR)"
 	mkdir -p "$(DISTDIR)/tests"
-	cp $(BIN) aqua.c Makefile README.md LICENSE "$(DISTDIR)/"
-	cp tests/test_aqua.c "$(DISTDIR)/tests/"
+	cp $(BIN) aqua.c media_linux.h Makefile README.md LICENSE "$(DISTDIR)/"
+	cp tests/test_aqua.c tests/test_media_linux.py tests/test_media_disconnect.py "$(DISTDIR)/tests/"
 	tar czf "$(DISTTGZ)" -C dist "$(notdir $(DISTDIR))"
 	rm -rf "$(DISTDIR)"
 	@echo "built $(DISTTGZ)"

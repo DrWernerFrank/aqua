@@ -1,0 +1,35 @@
+name: Linux release build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg dbus
+      - name: Build and test
+        run: |
+          make clean
+          make test all
+          dbus-run-session -- env G_DEBUG=fatal-warnings python3 tests/test_media_linux.py "$PWD/aqua"
+          env G_DEBUG=fatal-warnings python3 tests/test_media_disconnect.py "$PWD/aqua"
+      - name: Package
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: make dist VERSION="$RELEASE_VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: dist/aqua-${{ inputs.version }}-linux-x86_64.tar.gz
+          if-no-files-found: error

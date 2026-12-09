@@ -1,7 +1,7 @@
 # ♬ aqua
 
-A tiny, fast terminal music player. One C file, one codebase for Linux and
-Windows, no libraries, no GUI — it shells out to **ffplay** for audio and uses
+A tiny, fast terminal music player with a shared C codebase for Linux and
+Windows, no GUI — it shells out to **ffplay** for audio and uses
 **ffprobe** for track lengths. Minimal aqua/black/gray interface, no
 animations.
 
@@ -37,6 +37,11 @@ animations.
   runs, along with shuffle and repeat
 - Play / pause (a true pause: `SIGSTOP`/`SIGCONT` on Linux, thread-suspend on
   Windows), next / previous, seek
+- **Headphone and keyboard media buttons**: play/pause, next and previous work
+  in the background through Windows media sessions or Linux MPRIS. The desktop
+  chooses which player receives media commands. On Linux this requires a
+  desktop session with D-Bus and the GLib/GIO runtime libraries; playback
+  still works without them.
 - **Volume without dropouts** — applied live, in place: through `pactl`,
   `wpctl` or `amixer` on Linux (the first that answers), and through the
   Windows Core Audio per-app session on Windows. `+`/`-` never restart
@@ -56,11 +61,17 @@ animations.
 - **Metadata cache** — only new or modified files are re-probed, so large
   libraries open instantly; files ffprobe can't read are cached with an
   unknown duration so they aren't re-probed every launch either
-- Tiny: one C file for both platforms, no build dependencies beyond libc/Win32
-- **Small memory footprint** — a 5,000-track library with a warm cache sits
-  around 3 MB RSS on Linux and ~5 MB working set on Windows (about 180 bytes
-  per track): repeated names (artist, album, folder) are stored once and
-  shared, and the cache is parsed in place and released right after startup
+- Tiny: one C player for both platforms, with an optional Linux media-session
+  implementation loaded from the system GLib/GIO runtime
+- **Compact library storage** — repeated names (artist, album, folder) are
+  stored once and shared, and the cache is released after startup
+
+## Downloads
+
+Get the latest Windows `aqua.exe` or Linux x86-64 tarball from the
+[GitHub releases page](../../releases/latest). Both need `ffplay` and
+`ffprobe` on `PATH`. The Linux release targets glibc 2.35 or newer; on older
+systems, build from source using the instructions below.
 
 ## Requirements
 
@@ -72,6 +83,8 @@ animations.
   for live volume. Without any of them, a volume key restarts the track at
   its current position once the keys settle — a brief gap, but never a
   stutter chain
+- Linux media buttons require a D-Bus desktop session and the GLib/GIO runtime
+  libraries. Normal playback works without them.
 
 On Debian/Ubuntu/Linux Lite:
 
@@ -93,13 +106,13 @@ Make sure `~/.local/bin` is on your `PATH`.
 ### Linux release tarball
 
 `make dist` builds `aqua` and packages it with its source, `Makefile`,
-`README.md`, `LICENSE` and the test source as
+`README.md`, `LICENSE` and the Linux test sources as
 `dist/aqua-<version>-linux-x86_64.tar.gz`. The version comes from the latest
 git tag (`git describe --tags --abbrev=0`), or pass it explicitly:
 
 ```sh
-make dist VERSION=v1.5.0
-tar tzf dist/aqua-v1.5.0-linux-x86_64.tar.gz
+make dist VERSION=v1.6.0
+tar tzf dist/aqua-v1.6.0-linux-x86_64.tar.gz
 ```
 
 The binary is built on the machine that runs `make dist`, so build the tarball
@@ -126,8 +139,8 @@ running copy to quit first (and waits for it).
 
 ```powershell
 # Requirements: a MinGW-w64 gcc, plus ffmpeg on PATH (winget install Gyan.FFmpeg)
-gcc -O2 -Wall -o aqua.exe aqua.c -lgdi32
-aqua.exe "%USERPROFILE%\Music"
+gcc -O2 -Wall -o aqua.exe aqua.c -lgdi32 -lruntimeobject -lole32 -luuid
+.\aqua.exe "$env:USERPROFILE\Music"
 ```
 
 Or run **`install-windows.ps1`** (in this repo) to build, install to
@@ -137,7 +150,7 @@ Or run **`install-windows.ps1`** (in this repo) to build, install to
 powershell -ExecutionPolicy Bypass -File install-windows.ps1
 ```
 
-Both platforms share one source and one metadata format; the Linux and Windows
+Both platforms share the player source and metadata format; the Linux and Windows
 caches are interchangeable, so a library scanned on one is instant on the
 other (over a shared drive).
 

@@ -13,7 +13,7 @@
  *   cache            ~/.cache/aqua            %LOCALAPPDATA%\aqua
  *
  * Audio output is always ffplay and durations/tags always ffprobe (ffmpeg).
- * Build:  make           (or: cc -O2 -o aqua aqua.c; gcc -O2 -o aqua.exe aqua.c)
+ * Build:  make           (see README.md for platform-specific compiler flags)
  * Run:    aqua [directory]   (defaults to current directory)
  */
 
@@ -35,6 +35,10 @@
 #include <tlhelp32.h>     /* Toolhelp: suspend/resume a child's threads */
 #include <mmdeviceapi.h>  /* Core Audio: per-process volume without a restart */
 #include <audiopolicy.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <windows.media.h>
+#include <systemmediatransportcontrolsinterop.h>
 
 /* MinGW exposes the case-insensitive comparisons under different names */
 #define strcasecmp  _stricmp
@@ -65,6 +69,7 @@
 #include <sys/stat.h>
 #include <limits.h>
 #include <ctype.h>
+#include <dlfcn.h>
 #ifdef __GLIBC__
 #include <malloc.h>   /* malloc_trim: hand freed cache pages back to the OS */
 #endif
@@ -1660,8 +1665,7 @@ static void resume_process(DWORD pid) {
  * Every audio process has a "session" on the default output device with its
  * own volume knob (the one in the Volume Mixer). We find ffplay's session by
  * pid and turn that knob, so the stream is never interrupted. The GUIDs are
- * spelled out and ole32 is loaded at runtime so the build command stays
- * plain `gcc -O2 -Wall -o aqua.exe aqua.c`. */
+ * spelled out and ole32 is loaded at runtime. */
 static const GUID G_CLSID_MMDevEnum = {0xBCDE0395,0xE52F,0x467C,{0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E}};
 static const GUID G_IID_MMDevEnum   = {0xA95664D2,0x9614,0x4F35,{0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6}};
 static const GUID G_IID_SessMgr2    = {0x77AA99A0,0x1BD6,0x484F,{0x8B,0xC7,0x2C,0x65,0x4C,0x9A,0x9B,0x6F}};
@@ -2191,6 +2195,140 @@ static void prev_track(void) {
     play_track(queue[pos], 0);
     select_in_view(queue[pos]);
 }
+
+#ifdef _WIN32
+enum { MEDIA_PLAY = 1, MEDIA_PAUSE, MEDIA_NEXT, MEDIA_PREVIOUS };
+#define WM_AQUA_MEDIA (WM_APP + 1)
+
+typedef __x_ABI_CWindows_CMedia_CISystemMediaTransportControls MediaControls;
+typedef __x_ABI_CWindows_CMedia_CISystemMediaTransportControlsButtonPressedEventArgs MediaButtonArgs;
+typedef __FITypedEventHandler_2_Windows__CMedia__CSystemMediaTransportControls_Windows__CMedia__CSystemMediaTransportControlsButtonPressedEventArgs MediaHandler;
+typedef __FITypedEventHandler_2_Windows__CMedia__CSystemMediaTransportControls_Windows__CMedia__CSystemMediaTransportControlsButtonPressedEventArgsVtbl MediaHandlerVtbl;
+
+static MediaControls *media_controls;
+static HWND media_window;
+static DWORD media_thread;
+static EventRegistrationToken media_token;
+static int media_registered, media_ro_initialized;
+
+static HRESULT STDMETHODCALLTYPE media_query(MediaHandler *handler, REFIID iid, void **object) {
+    static const GUID handler_iid = {0x0557e996, 0x7b23, 0x5bae, {0xaa,0x81,0xea,0x0d,0x67,0x11,0x43,0xa4}};
+    if (!object) return E_POINTER;
+    *object = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &handler_iid)) return E_NOINTERFACE;
+    *object = handler;
+    return S_OK;
+}
+
+static ULONG STDMETHODCALLTYPE media_addref(MediaHandler *handler) { (void)handler; return 2; }
+static ULONG STDMETHODCALLTYPE media_release(MediaHandler *handler) { (void)handler; return 1; }
+
+static HRESULT STDMETHODCALLTYPE media_invoke(MediaHandler *handler, MediaControls *sender, MediaButtonArgs *args) {
+    __x_ABI_CWindows_CMedia_CSystemMediaTransportControlsButton button;
+    int action = 0;
+    (void)handler; (void)sender;
+    if (FAILED(args->lpVtbl->get_Button(args, &button))) return S_OK;
+    switch (button) {
+        case SystemMediaTransportControlsButton_Play: action = MEDIA_PLAY; break;
+        case SystemMediaTransportControlsButton_Pause: action = MEDIA_PAUSE; break;
+        case SystemMediaTransportControlsButton_Next: action = MEDIA_NEXT; break;
+        case SystemMediaTransportControlsButton_Previous: action = MEDIA_PREVIOUS; break;
+        default: break;
+    }
+    if (action) PostThreadMessageW(media_thread, WM_AQUA_MEDIA, (WPARAM)action, 0);
+    return S_OK;
+}
+
+static MediaHandlerVtbl media_handler_vtbl = { media_query, media_addref, media_release, media_invoke };
+static MediaHandler media_handler = { &media_handler_vtbl };
+
+static void media_keys_init(void) {
+    static const GUID interop_iid = {0xddb0472d, 0xc911, 0x4a1f, {0x86,0xd9,0xdc,0x3d,0x71,0xa9,0x5f,0x5a}};
+    static const GUID controls_iid = {0x99fa3ff4, 0x1742, 0x42a6, {0x90,0x2e,0x08,0x7d,0x41,0xf9,0x65,0xec}};
+    const WCHAR name[] = L"Windows.Media.SystemMediaTransportControls";
+    ISystemMediaTransportControlsInterop *interop = NULL;
+    HSTRING class_name = NULL;
+    MSG message;
+    HRESULT result = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(result)) return;
+    media_ro_initialized = 1;
+    media_thread = GetCurrentThreadId();
+    PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE);
+    media_window = CreateWindowExW(0, L"STATIC", L"aqua", 0, 0, 0, 0, 0, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (!media_window || FAILED(WindowsCreateString(name, (UINT32)(sizeof name / sizeof name[0] - 1), &class_name))) return;
+    result = RoGetActivationFactory(class_name, &interop_iid, (void **)&interop);
+    WindowsDeleteString(class_name);
+    if (FAILED(result)) return;
+    result = interop->lpVtbl->GetForWindow(interop, media_window, &controls_iid, (void **)&media_controls);
+    interop->lpVtbl->Release(interop);
+    if (FAILED(result)) return;
+    media_controls->lpVtbl->put_IsPlayEnabled(media_controls, TRUE);
+    media_controls->lpVtbl->put_IsPauseEnabled(media_controls, TRUE);
+    media_controls->lpVtbl->put_IsNextEnabled(media_controls, TRUE);
+    media_controls->lpVtbl->put_IsPreviousEnabled(media_controls, TRUE);
+    if (SUCCEEDED(media_controls->lpVtbl->add_ButtonPressed(media_controls, &media_handler, &media_token))) {
+        media_registered = 1;
+        media_controls->lpVtbl->put_IsEnabled(media_controls, TRUE);
+    }
+}
+
+static void media_keys_poll(void) {
+    MSG message;
+    static int last_cur = -2, last_paused = -1, last_probed = -1;
+    while (PeekMessageW(&message, NULL, WM_AQUA_MEDIA, WM_AQUA_MEDIA, PM_REMOVE)) {
+        switch (message.wParam) {
+            case MEDIA_PLAY: if (cur < 0) next_track(); else if (paused) toggle_pause(); break;
+            case MEDIA_PAUSE: if (cur >= 0 && !paused) toggle_pause(); break;
+            case MEDIA_NEXT: next_track(); break;
+            case MEDIA_PREVIOUS: prev_track(); break;
+        }
+    }
+    if (media_controls && (cur != last_cur || paused != last_paused))
+        media_controls->lpVtbl->put_PlaybackStatus(media_controls,
+            cur < 0 ? MediaPlaybackStatus_Stopped : paused ? MediaPlaybackStatus_Paused : MediaPlaybackStatus_Playing);
+    if (media_controls && (cur != last_cur || (cur >= 0 && tracks[cur].probed != last_probed))) {
+        __x_ABI_CWindows_CMedia_CISystemMediaTransportControlsDisplayUpdater *updater = NULL;
+        __x_ABI_CWindows_CMedia_CIMusicDisplayProperties *properties = NULL;
+        WCHAR wide[PATH_MAX];
+        char title[PATH_MAX];
+        HSTRING value = NULL;
+        const char *name = cur < 0 ? "aqua" : disp_title(&tracks[cur], title, sizeof title);
+        if (SUCCEEDED(media_controls->lpVtbl->get_DisplayUpdater(media_controls, &updater)) && updater) {
+            updater->lpVtbl->put_Type(updater, MediaPlaybackType_Music);
+            if (SUCCEEDED(updater->lpVtbl->get_MusicProperties(updater, &properties)) && properties) {
+                if (utf8_to_wide(name, wide, PATH_MAX) && SUCCEEDED(WindowsCreateString(wide, (UINT32)wcslen(wide), &value))) {
+                    properties->lpVtbl->put_Title(properties, value);
+                    WindowsDeleteString(value);
+                }
+                value = NULL;
+                name = cur >= 0 && tracks[cur].artist ? tracks[cur].artist : "";
+                if (utf8_to_wide(name, wide, PATH_MAX) && SUCCEEDED(WindowsCreateString(wide, (UINT32)wcslen(wide), &value))) {
+                    properties->lpVtbl->put_Artist(properties, value);
+                    WindowsDeleteString(value);
+                }
+                properties->lpVtbl->Release(properties);
+            }
+            updater->lpVtbl->Update(updater);
+            updater->lpVtbl->Release(updater);
+        }
+    }
+    last_cur = cur;
+    last_paused = paused;
+    last_probed = cur >= 0 ? tracks[cur].probed : -1;
+}
+
+static void media_keys_release(void) {
+    if (media_controls) {
+        media_controls->lpVtbl->put_IsEnabled(media_controls, FALSE);
+        if (media_registered) media_controls->lpVtbl->remove_ButtonPressed(media_controls, media_token);
+        media_controls->lpVtbl->Release(media_controls);
+    }
+    if (media_window) DestroyWindow(media_window);
+    if (media_ro_initialized) RoUninitialize();
+}
+#else
+#include "media_linux.h"
+#endif
 
 static void seek(double delta) {
     if (cur < 0) return;
@@ -3503,6 +3641,8 @@ int main(int argc, char **argv) {
 
     volume_init();
 
+    media_keys_init();
+
     term_raw();
     printf("\033[2J");
     fflush(stdout);
@@ -3517,6 +3657,7 @@ int main(int argc, char **argv) {
 
     int running = 1;
     while (running && !g_stop && !instance_quit_requested()) {
+        media_keys_poll();
         /* reap a naturally-finished track -> advance */
         if (child_finished()) {
             if (!intentional) {
@@ -3865,6 +4006,7 @@ int main(int argc, char **argv) {
     stop_child();
     scope_stop();
     save_cache();          /* persist anything probed this session */
+    media_keys_release();
     free_arena();          /* track strings: one bulk release, no per-string frees */
     free_intern();
 #ifdef _WIN32
