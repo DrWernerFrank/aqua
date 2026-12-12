@@ -1,0 +1,27 @@
+name: Windows lyrics preview
+on:
+  push:
+    branches: [preview/lyrics]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Build and test
+        shell: msys2 {0}
+        run: |
+          gcc -std=c11 -O2 -Wall -o aqua.exe aqua.c -lgdi32 -lruntimeobject -lole32 -luuid
+          gcc -std=c11 -Wall tests/test_lyrics.c -o test_lyrics.exe
+          ./test_lyrics.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aqua-windows-lyrics
+          path: aqua.exe
+          if-no-files-found: error

@@ -18,11 +18,11 @@ DISTTGZ = $(DISTDIR).tar.gz
 
 all: $(BIN)
 
-$(BIN): aqua.c media_linux.h
+$(BIN): aqua.c lyrics.h lyrics_reader.h media_linux.h
 	$(CC) $(CFLAGS) -o $(BIN) aqua.c $(LDLIBS)
 
 ifneq ($(OS),Windows_NT)
-tests/test_aqua: tests/test_aqua.c aqua.c media_linux.h
+tests/test_aqua: tests/test_aqua.c aqua.c lyrics.h lyrics_reader.h media_linux.h
 	$(CC) $(CFLAGS) -o tests/test_aqua tests/test_aqua.c $(LDLIBS)
 
 test: tests/test_aqua
@@ -33,7 +33,7 @@ test: tests/test_aqua
 dist: $(BIN) tests/test_aqua
 	rm -rf "$(DISTDIR)"
 	mkdir -p "$(DISTDIR)/tests"
-	cp $(BIN) aqua.c media_linux.h Makefile README.md LICENSE "$(DISTDIR)/"
+	cp $(BIN) aqua.c lyrics.h lyrics_reader.h media_linux.h Makefile README.md LICENSE "$(DISTDIR)/"
 	cp tests/test_aqua.c tests/test_media_linux.py tests/test_media_disconnect.py "$(DISTDIR)/tests/"
 	tar czf "$(DISTTGZ)" -C dist "$(notdir $(DISTDIR))"
 	rm -rf "$(DISTDIR)"

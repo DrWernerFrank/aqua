@@ -1,9 +1,8 @@
 # ♬ aqua
 
 A tiny, fast terminal music player with a shared C codebase for Linux and
-Windows, no GUI — it shells out to **ffplay** for audio and uses
-**ffprobe** for track lengths. Minimal aqua/black/gray interface, no
-animations.
+Windows, — it shells out to **ffplay** for audio and uses
+**ffprobe** for track lengths. Minimal aqua/black/gray interface.
 
 ```
   ♬ AQUA   1024 tracks
@@ -65,6 +64,21 @@ animations.
   implementation loaded from the system GLib/GIO runtime
 - **Compact library storage** — repeated names (artist, album, folder) are
   stored once and shared, and the cache is released after startup
+
+### Lyrics
+
+Place a UTF-8 sidecar beside the audio, for example `Kerala.lrc` beside
+`Kerala.flac`. Aqua follows its line timestamps, including repeated
+timestamps and the LRC offset tag. If the sidecar has no usable timed lyrics,
+Aqua looks for lyrics in the audio file’s format and stream tags.
+During playback the current LRC line appears inside Aqua, below the song title.
+The sung letters change color using enhanced LRC word timestamps when available.
+For line-only LRC, Aqua estimates the highlight between adjacent line timestamps.
+Pause freezes the highlight and seeking updates it immediately.
+
+Embedded lyrics open automatically in a full-player reader, preserving the
+stored text and stanza breaks. Use arrows, Page Up/Down, Home/End, or the
+Windows mouse wheel to scroll. Esc returns to the library and L reopens the reader.
 
 ## Downloads
 
@@ -184,6 +198,7 @@ shortcut or shell alias that always passes one folder keeps your choice. A
 | `r`            | repeat: off / all / one |
 | `g` / `G`, `Home` / `End` | jump to top / bottom |
 | `PgUp` / `PgDn`| move a page            |
+| `Delete` | move selected audio to Trash after confirmation (also clickable on Windows) |
 | `q` / `Ctrl-C` | quit                    |
 
 Every action in the table can also be reached with a key of your choosing, on
