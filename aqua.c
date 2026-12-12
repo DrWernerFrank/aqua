@@ -32,6 +32,7 @@
 #include <conio.h>        /* _kbhit / _getch */
 #define COBJMACROS
 #include <windows.h>
+#include <shlobj.h>
 #include <tlhelp32.h>     /* Toolhelp: suspend/resume a child's threads */
 #include <mmdeviceapi.h>  /* Core Audio: per-process volume without a restart */
 #include <audiopolicy.h>
@@ -96,7 +97,7 @@
 enum {
     KEY_UP = 1000, KEY_DOWN, KEY_RIGHT, KEY_LEFT,   /* arrows */
     KEY_HOME, KEY_END, KEY_PGUP, KEY_PGDN,
-    KEY_BTAB,                                      /* Shift-Tab */
+    KEY_DELETE, KEY_BTAB,                                      /* Shift-Tab */
     KEY_IGNORE = -2                                /* consumed, no action */
 };
 
@@ -224,18 +225,31 @@ static int  setsel = 0;                  /* selection in the Settings tab: an in
 enum {
     KB_PLAY, KB_NEXT, KB_PREV, KB_SEEKF, KB_SEEKB,
     KB_UP, KB_DOWN, KB_SHUFFLE, KB_REPEAT, KB_SEARCH, KB_QUIT,
-    KB_VOLUP, KB_VOLDN, KB_COUNT
+    KB_VOLUP, KB_VOLDN,
+#ifdef _WIN32
+    KB_ISLAND,
+#endif
+    KB_COUNT
 };
 static const char *const kb_names[KB_COUNT] = {
     "Play / pause", "Next track", "Previous track",
     "Seek forward", "Seek back", "Move up", "Move down",
     "Shuffle", "Repeat", "Search", "Quit",
-    "Volume up", "Volume down"
+    "Volume up", "Volume down",
+#ifdef _WIN32
+    "Show / remove floating lyrics"
+#endif
 };
 static const int kb_def[KB_COUNT] = {
     ' ', 'n', 'b', KEY_RIGHT, KEY_LEFT,
-    KEY_UP, KEY_DOWN, 's', 'r', '/', 'q', '+', '-'
+    KEY_UP, KEY_DOWN, 's', 'r', '/', 'q', '+', '-',
+#ifdef _WIN32
+    'i'
+#endif
 };
+#ifdef _WIN32
+static int island_size = 15, island_face, island_removed;
+#endif
 static int kb_key[KB_COUNT];
 static int kb_open = 0;                  /* 1 = the keybind editor is showing */
 static int kbsel = 0;                    /* selection in the keybind editor */
@@ -469,6 +483,11 @@ static void load_settings(void) {
         if      (!strcmp(ln, "accent"))     set_color(&col[SET_ACCENT], v);
         else if (!strcmp(ln, "background")) set_color(&col[SET_BG], v);
         else if (!strcmp(ln, "text"))       set_color(&col[SET_TEXT], v);
+#ifdef _WIN32
+        else if (!strcmp(ln, "lyric_size")) { if (n>=9 && n<=60) island_size=n; }
+        else if (!strcmp(ln, "lyric_face")) { if (n>=0 && n<5) island_face=n; }
+        else if (!strcmp(ln, "lyric_removed")) island_removed=n!=0;
+#endif
         else if (!strcmp(ln, "seek"))       seek_step = cycle_opt(seek_opts, 5, n, 0);
         else if (!strcmp(ln, "volstep"))    vol_step  = cycle_opt(vol_opts, 4, n, 0);
         else if (!strcmp(ln, "start"))      { if (n >= 0 && n < 4) start_tab = n; }
@@ -508,6 +527,9 @@ static void save_settings(void) {
     fprintf(f, "scope=%d\nscmode=%d\nscspan=%d\nscgain=%d\nsctrig=%d\nscstyle=%d\nscfps=%d\nscdelay=%d\n",
             scope_on, sc_mode, sc_span, sc_gain, sc_trig, sc_blocks, sc_fps, sc_delay);
     fprintf(f, "sccolx=%s\nsccoly=%s\nscsmooth=%d\nscxyview=%d\n", col[3].code, col[4].code, sc_smooth, sc_xyview);
+#ifdef _WIN32
+    fprintf(f,"lyric_size=%d\nlyric_face=%d\nlyric_removed=%d\n",island_size,island_face,island_removed);
+#endif
     fprintf(f, "fadein=%.2f\nfadeout=%.2f\n", fade_in, fade_out);
     for (int i = 0; i < KB_COUNT; i++) fprintf(f, "bind_%d=%d\n", i, kb_key[i]);
     if (music_dir[0]) fprintf(f, "music=%s\nmusicfrom=%s\n", music_dir, music_from);
@@ -1984,6 +2006,9 @@ static void start_ffplay(int idx, double startpos) {
 static void play_track(int idx, double startpos) {
     if (idx < 0 || idx >= ntracks) return;
     stop_child();
+#ifdef _WIN32
+    if (cur != idx) island_hidden = 0;
+#endif
     if (cur != idx || startpos <= 0) load_lyrics(&tracks[idx]);
     cur = idx;
     play_gen++;
@@ -3020,6 +3045,70 @@ static void flush_line(Delta *del, int row, const char *line) {
     shadow_hash[row] = h;
 }
 
+static int delete_target = -1, delete_failed;
+
+static int trash_audio(const char *path) {
+#ifdef _WIN32
+    WCHAR relative[PATH_MAX], absolute[PATH_MAX];
+    if (!utf8_to_wide(path,relative,PATH_MAX)) return 0;
+    DWORD length = GetFullPathNameW(relative,PATH_MAX,absolute,NULL);
+    if (!length || length >= PATH_MAX) return 0;
+    IFileOperation *op = NULL;
+    IShellItem *item = NULL;
+    HRESULT init = CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
+    HRESULT hr = CoCreateInstance(&CLSID_FileOperation,NULL,CLSCTX_ALL,&IID_IFileOperation,(void **)&op);
+    if (SUCCEEDED(hr)) hr = IFileOperation_SetOperationFlags(op,FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING);
+    if (SUCCEEDED(hr)) hr = SHCreateItemFromParsingName(absolute,NULL,&IID_IShellItem,(void **)&item);
+    if (SUCCEEDED(hr)) hr = IFileOperation_DeleteItem(op,item,NULL);
+    if (SUCCEEDED(hr)) hr = IFileOperation_PerformOperations(op);
+    BOOL aborted = TRUE;
+    if (SUCCEEDED(hr)) hr = IFileOperation_GetAnyOperationsAborted(op,&aborted);
+    if (item) IShellItem_Release(item);
+    if (op) IFileOperation_Release(op);
+    if (SUCCEEDED(init)) CoUninitialize();
+    return SUCCEEDED(hr) && !aborted && GetFileAttributesW(absolute)==INVALID_FILE_ATTRIBUTES;
+#else
+    pid_t pid = fork();
+    if (!pid) { execlp("gio","gio","trash","--",path,(char *)NULL); _exit(127); }
+    int status;
+    if (pid < 0) return 0;
+    while (waitpid(pid,&status,0)<0) if (errno!=EINTR) return 0;
+    return WIFEXITED(status) && WEXITSTATUS(status)==0;
+#endif
+}
+
+static void delete_selected(int index) {
+    if (index < 0 || index >= ntracks) return;
+    char absolute[PATH_MAX];
+    const char *path = abs_path(tracks[index].path,absolute);
+    if (!path) { delete_failed = 1; return; }
+    int was_current = index==cur, was_paused = paused;
+    double pos = was_current ? elapsed() : 0;
+    if (was_current) stop_child();
+    if (!trash_audio(path)) {
+        if (was_current) { play_track(index,pos); if (was_paused) toggle_pause(); }
+        delete_failed = 1;
+        return;
+    }
+    for (int i=0;i<ncache;i++) if (!strcmp(cache[i].path,path)) {
+        free(cache[i].path);
+        free(cache[i].title);
+        free(cache[i].artist);
+        free(cache[i].album);
+        cache[i] = cache[--ncache];
+        break;
+    }
+    if (was_current) { cur=-1; paused=reader_open=0; }
+    else if (cur>index) cur--;
+    ntracks--;
+    memmove(tracks+index,tracks+index+1,(size_t)(ntracks-index)*sizeof *tracks);
+    build_albums();
+    rebuild_albums_view();
+    rebuild_view();
+    save_cache();
+}
+
+
 static void draw(void) {
     int rows, cols;
     get_size(&rows, &cols);
@@ -3058,7 +3147,7 @@ static void draw(void) {
 
     if (cur >= 0 && metadata_lyrics && reader_open) {
 #ifdef _WIN32
-        update_island(NULL, 0);
+        update_island(NULL, 0, 0);
 #endif
         if (rows > MAX_FRAME_LINES) rows = MAX_FRAME_LINES;
         reader_page = rows > 2 ? rows-2 : 1;
@@ -3158,6 +3247,18 @@ static void draw(void) {
     else
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "%d tracks" RESET, ntracks);
+    if (!album_list && !scope && !settings && nview && !searching) {
+        if (delete_target >= 0) {
+            char name[1024], fit[1024];
+            const char *file = track_name(&tracks[delete_target],name,sizeof name);
+            emit(line,sizeof line,0,"  Trash %s?  Y / Esc",fit_text(file,fit,sizeof fit,cols>22 ? cols-22 : 1));
+        } else if (delete_failed) emit(line,sizeof line,0,"  Could not move the song to Trash. Press a key.");
+        else {
+            char detail[MAX_LINE];
+            snprintf(detail,sizeof detail,"%s",line);
+            emit(line,sizeof line,0,AQUA "[Delete song]" RESET " %s",detail);
+        }
+    }
     flush_line(&del, row++, line);
 
     /* ---- list body ---- */
@@ -3413,7 +3514,7 @@ static void draw(void) {
             flush_line(&del, row++, line);
         }
 #ifdef _WIN32
-        update_island(lyric_timed ? (*lyric ? lyric : dtitle) : NULL, slide);
+        update_island(lyric_timed ? (*lyric ? lyric : dtitle) : NULL, slide, sung_letters(active,el,dur));
 #endif
         /* progress bar */
         int bar_w = cols - 20;
@@ -3429,7 +3530,7 @@ static void draw(void) {
         flush_line(&del, row++, line);
     } else {
 #ifdef _WIN32
-        update_island(NULL, 0);
+        update_island(NULL, 0, 0);
 #endif
         emit(line, sizeof line, 0, "  " GRAY "Nothing playing" RESET);
         flush_line(&del, row++, line);
@@ -3539,6 +3640,7 @@ static int key_from_event(const KEY_EVENT_RECORD *ke) {
         case VK_END:    return KEY_END;
         case VK_PRIOR:  return KEY_PGUP;
         case VK_NEXT:   return KEY_PGDN;
+        case VK_DELETE: return KEY_DELETE;
         case VK_TAB:
             if (ke->dwControlKeyState & SHIFT_PRESSED) return KEY_BTAB;
             break;
@@ -3557,6 +3659,13 @@ static int read_key(void) {
     DWORD n = 0;
     while (PeekConsoleInputW(hIn, &ir, 1, &n) && n == 1) {
         ReadConsoleInputW(hIn, &ir, 1, &n);
+        if (ir.EventType == MOUSE_EVENT && !reader_open && ir.Event.MouseEvent.dwEventFlags==0
+            && ir.Event.MouseEvent.dwButtonState==FROM_LEFT_1ST_BUTTON_PRESSED) {
+            CONSOLE_SCREEN_BUFFER_INFO info;
+            COORD p = ir.Event.MouseEvent.dwMousePosition;
+            if (GetConsoleScreenBufferInfo(hOut,&info) && p.Y == info.srWindow.Top+1
+                && p.X >= info.srWindow.Left && p.X < info.srWindow.Left+13) return KEY_DELETE;
+        }
         if (reader_open && ir.EventType == MOUSE_EVENT && ir.Event.MouseEvent.dwEventFlags == MOUSE_WHEELED)
             return (SHORT)HIWORD(ir.Event.MouseEvent.dwButtonState) > 0 ? KEY_UP : KEY_DOWN;
         if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown) continue;
@@ -3569,7 +3678,7 @@ static int read_key(void) {
  * waitable, so a key wakes the loop at once instead of after a sleep. */
 static int wait_key(int ms) {
     static int mouse_enabled = 0;
-    int want_mouse = cur >= 0 && reader_open;
+    int want_mouse = (cur >= 0 && reader_open) || (!on_album_list() && tab!=TAB_SCOPE && tab!=TAB_SETTINGS && nview);
     if (want_mouse != mouse_enabled) {
         DWORD mode;
         if (GetConsoleMode(hIn,&mode)) {
@@ -3633,6 +3742,7 @@ static int read_key(void) {
                 switch (num) {
                     case 1: case 7: return KEY_HOME;
                     case 4: case 8: return KEY_END;
+                    case 3: return KEY_DELETE;
                     case 5: return KEY_PGUP;
                     case 6: return KEY_PGDN;
                     default:  return KEY_IGNORE;   /* Ins, Del, F-keys */
@@ -3802,6 +3912,28 @@ int main(int argc, char **argv) {
                     : (volume_waiting() || (cur >= 0 && lyric_timed && !paused)) ? 50 : PLAT_MAX_IDLE_MS;
         if (wait_key(wait_ms)) {
             int k = read_key();
+            if (delete_target >= 0) {
+                if (k == 'y' || k == 'Y') { delete_selected(delete_target); probe_idx=0; }
+                if (k>0) delete_target=-1;
+                draw();
+                continue;
+            }
+            if (k>0) delete_failed=0;
+            if (k==KEY_DELETE && !searching && !editing && !reader_open && !kb_open &&
+                !on_album_list() && tab!=TAB_SCOPE && tab!=TAB_SETTINGS && nview) {
+                delete_target=view[sel];
+                draw();
+                continue;
+            }
+#ifdef _WIN32
+            if (!kb_open && !editing && !searching && kb_translate(k)=='i') {
+                island_removed = !(island_removed || island_hidden);
+                island_hidden = 0;
+                save_settings();
+                draw();
+                continue;
+            }
+#endif
             if (cur >= 0 && metadata_lyrics && reader_open) {
                 switch (k) {
                     case KEY_UP: case 'k': reader_scroll(-1); break;
@@ -4147,7 +4279,7 @@ int main(int argc, char **argv) {
         /* throttle redraws to ~10/sec so probing/progress stay smooth; the
          * oscilloscope runs at its own frame rate while a track is moving */
         double t = now_sec();
-        if (t - last_draw >= (moving ? 1.0 / sc_fps : 0.1)) { draw(); last_draw = t; }
+        if (t - last_draw >= (moving ? 1.0 / sc_fps : cur>=0 && lyric_timed && !paused ? 1.0/30 : 0.1)) { draw(); last_draw = t; }
     }
 
     stop_child();
@@ -4157,8 +4289,10 @@ int main(int argc, char **argv) {
     free_arena();          /* track strings: one bulk release, no per-string frees */
     free(reader_rows);
     free(lyric_data);
+    free(word_marks);
     free(cues);
 #ifdef _WIN32
+    island_hide();
     if (island) DestroyWindow(island);
     if (island_font) DeleteObject(island_font);
 #endif

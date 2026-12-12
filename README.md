@@ -72,7 +72,12 @@ Place a UTF-8 sidecar beside the audio, for example `Kerala.lrc` beside
 timestamps and the LRC offset tag. If the sidecar has no usable timed lyrics,
 Aqua looks for lyrics in the audio file’s format and stream tags.
 A matching LRC animates in the footer and in a draggable Windows desktop
-window above other apps. Between cues, the window shows the track title.
+window above other apps. Enhanced LRC word timestamps guide the letter highlight.
+For line-only LRC, Aqua interpolates between adjacent line timestamps. Between
+cues, the window shows the track title. Single clicks pass through. Double-click
+the text to edit, drag to move, and scroll over it to resize. Clicking outside
+locks it. Right-click the text for font, resize, hide for this song, or remove.
+Press `i` to restore or toggle it (Settings → Custom keybinds).
 Embedded lyrics open automatically in a full-player reader, preserving the
 stored text and stanza breaks. Use arrows, Page Up/Down, Home/End, or the
 Windows mouse wheel to scroll. Esc returns to the library and L reopens the reader.
@@ -195,6 +200,7 @@ shortcut or shell alias that always passes one folder keeps your choice. A
 | `r`            | repeat: off / all / one |
 | `g` / `G`, `Home` / `End` | jump to top / bottom |
 | `PgUp` / `PgDn`| move a page            |
+| `Delete` | move selected audio to Trash after confirmation (also clickable on Windows) |
 | `q` / `Ctrl-C` | quit                    |
 
 Every action in the table can also be reached with a key of your choosing, on

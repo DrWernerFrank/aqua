@@ -37,6 +37,11 @@ int main(void) {
     reader_page = 2;
     reader_scroll(100);
     assert(reader_count > 3 && reader_top == reader_count-2);
+    char enhanced[]="[00:01][00:11]<00:01>Sing <00:03>it\n[00:15]End";
+    parse_lyrics(enhanced);
+    assert(!strcmp(cues[0].text,"Sing it") && cues[0].letters==7);
+    assert(sung_letters(0,2,20)==2.5 && sung_letters(1,12,20)==2.5);
+    free(word_marks);
     free(reader_rows);
     free(cues);
     free(lyric_data);
