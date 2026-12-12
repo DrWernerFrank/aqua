@@ -1,0 +1,72 @@
+name: Publish release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg dbus
+      - run: |
+          make clean
+          make test all
+          dbus-run-session -- env G_DEBUG=fatal-warnings python3 tests/test_media_linux.py "$PWD/aqua"
+          env G_DEBUG=fatal-warnings python3 tests/test_media_disconnect.py "$PWD/aqua"
+      - run: make dist VERSION="$RELEASE_VERSION"
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: dist/aqua-${{ inputs.version }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - shell: msys2 {0}
+        run: |
+          gcc -std=c11 -O2 -Wall -o aqua.exe aqua.c -lgdi32 -lruntimeobject -lole32 -luuid
+          gcc -std=c11 -Wall tests/test_lyrics.c -o test_lyrics.exe
+          ./test_lyrics.exe
+          gcc -std=c11 -Wall -Wextra tests/test_windows_keys.c -o test_windows_keys.exe -lgdi32 -lruntimeobject -lole32 -luuid
+          ./test_windows_keys.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: aqua.exe
+          if-no-files-found: error
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          cat > notes.md <<'EOF'
+          - Follow timed LRC and embedded lyrics with the current line highlighted.
+          - Import LRC files, customize lyrics shortcuts, and move songs to Trash.
+          - Open the guide from Settings, and quit from the startup guide.
+
+          Both platforms require ffplay and ffprobe on PATH. The Linux x86-64 build requires glibc 2.35 or newer.
+          EOF
+          gh release create "$RELEASE_VERSION" release/* --target "$RELEASE_COMMIT" --title "$RELEASE_VERSION - Lyrics" --notes-file notes.md
