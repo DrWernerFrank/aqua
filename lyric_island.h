@@ -10,7 +10,7 @@ enum { MENU_EDIT=1, MENU_SMALL, MENU_LARGE, MENU_HIDE, MENU_REMOVE, MENU_FONT=10
 static const WCHAR *const island_faces[] = {L"Consolas",L"Cascadia Mono",L"Lucida Console",L"Segoe UI",L"Georgia"};
 static HHOOK island_mouse;
 static RECT island_content;
-static int island_edit, island_menu, island_hidden, island_dirty = 1;
+static int island_edit, island_menu, island_dirty = 1;
 static POINT island_drag;
 static int island_dragging;
 

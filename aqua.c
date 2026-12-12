@@ -179,6 +179,9 @@ enum { SET_ACCENT, SET_BG, SET_TEXT,          /* colour rows: index col[] */
        SET_SC_XYVIEW, SET_SC_SMOOTH,
        SET_SC_COLX, SET_SC_COLY,                             /* colour rows: col[3], col[4] */
        SET_FADEIN, SET_FADEOUT, SET_KEYBINDS,
+#ifdef _WIN32
+       SET_ISLAND, SET_ISLAND_FONT, SET_ISLAND_SIZE,
+#endif
        SET_RESET, SET_COUNT };
 static const char *const set_names[SET_COUNT] = {
     "Accent color", "Background color", "Text color",
@@ -189,6 +192,9 @@ static const char *const set_names[SET_COUNT] = {
     "Scope X-Y view", "Scope X-Y smoothing",
     "Scope X color (left)", "Scope Y color (right)",
     "Fade in", "Fade out", "Custom keybinds",
+#ifdef _WIN32
+    "Floating lyrics", "Lyrics font", "Lyrics size",
+#endif
     "Reset all settings"
 };
 typedef struct {
@@ -248,7 +254,8 @@ static const int kb_def[KB_COUNT] = {
 #endif
 };
 #ifdef _WIN32
-static int island_size = 15, island_face, island_removed;
+static int island_size = 15, island_face, island_removed, island_hidden;
+static void island_style(int size, int face);
 #endif
 static int kb_key[KB_COUNT];
 static int kb_open = 0;                  /* 1 = the keybind editor is showing */
@@ -539,6 +546,11 @@ static void save_settings(void) {
 /* change the selected option row by one step (dir = +1 / -1) */
 static void setting_step(int dir) {
     switch (set_row()) {
+#ifdef _WIN32
+        case SET_ISLAND: island_removed = !island_removed; island_hidden = 0; break;
+        case SET_ISLAND_FONT: island_style(island_size,(island_face+dir+5)%5); break;
+        case SET_ISLAND_SIZE: island_style(island_size+dir,island_face); break;
+#endif
         case SET_SEEK:    seek_step = cycle_opt(seek_opts, 5, seek_step, dir); break;
         case SET_VOLSTEP: vol_step  = cycle_opt(vol_opts, 4, vol_step, dir); break;
         case SET_START:   start_tab = (start_tab + dir + 4) % 4; break;
@@ -562,6 +574,10 @@ static void setting_step(int dir) {
 
 static void settings_reset(void) {
     for (int i = 0; i < 5; i++) set_color(&col[i], col[i].def);
+#ifdef _WIN32
+    island_removed = island_hidden = 0;
+    island_style(15,0);
+#endif
     seek_step = 5; vol_step = 5; start_tab = TAB_TRACKS;
     sc_mode = 0; sc_span = 50; sc_gain = 0; sc_trig = 1; sc_blocks = 0; sc_fps = 30; sc_delay = 200; sc_smooth = 3; sc_xyview = 1;
     fade_in = fade_out = 0; kb_defaults(); kb_open = 0; kb_capture = 0;
@@ -3145,7 +3161,7 @@ static void draw(void) {
     char line[MAX_LINE];
     int lo = 0, row = 0;
 
-    if (cur >= 0 && metadata_lyrics && reader_open) {
+    if (delete_target < 0 && cur >= 0 && metadata_lyrics && reader_open) {
 #ifdef _WIN32
         update_island(NULL, 0, 0);
 #endif
@@ -3352,6 +3368,11 @@ static void draw(void) {
                 else if (id == SET_SC_XYVIEW) val = sc_xyview_names[sc_xyview];
                 else if (id == SET_FADEIN)    { if (fade_in  > 0) snprintf(vbuf, sizeof vbuf, "%.1fs", fade_in);  else val = "off"; }
                 else if (id == SET_FADEOUT)   { if (fade_out > 0) snprintf(vbuf, sizeof vbuf, "%.1fs", fade_out); else val = "off"; }
+#ifdef _WIN32
+                else if (id == SET_ISLAND) val = island_removed ? "off" : "on";
+                else if (id == SET_ISLAND_FONT) wide_to_utf8(island_faces[island_face],vbuf,sizeof vbuf);
+                else if (id == SET_ISLAND_SIZE) snprintf(vbuf,sizeof vbuf,"%d px",island_size);
+#endif
                 else if (id == SET_KEYBINDS)  val = "edit";
                 if (id == SET_MUSIC) {               /* a path gets the rest of the line */
                     int room = cols - 19, pl = (int)strlen(lib_dir);
