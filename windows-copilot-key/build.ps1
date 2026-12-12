@@ -3,8 +3,8 @@
 # for icons, and the Windows SDK's makeappx + signtool. One UAC prompt
 # appears when trusting the self-signed certificate.
 param(
-    [string]$AquaExe  = "C:\Users\Hp\AppData\Local\Programs\aqua\aqua.exe",
-    [string]$MusicDir = "C:\Users\Hp\Music",
+    [string]$AquaExe  = (Join-Path $env:LOCALAPPDATA "Programs\aqua\aqua.exe"),
+    [string]$MusicDir = (Join-Path $env:USERPROFILE "Music"),
     [string]$IconPath = ""
 )
 

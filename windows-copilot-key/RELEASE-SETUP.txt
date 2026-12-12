@@ -1,0 +1,8 @@
+Aqua Windows bundle
+
+1. Extract this archive and run install-windows.ps1 in PowerShell.
+2. To set up the optional Copilot key, follow windows-copilot-key/README.md.
+   This builds and installs a separate signed Windows provider package.
+3. Select aqua in Windows Settings under Customize Copilot key.
+
+The player also requires ffplay and ffprobe on PATH.

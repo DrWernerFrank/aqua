@@ -42,10 +42,21 @@ jobs:
           ./test_lyrics.exe
           gcc -std=c11 -Wall -Wextra tests/test_windows_keys.c -o test_windows_keys.exe -lgdi32 -lruntimeobject -lole32 -luuid
           ./test_windows_keys.exe
+      - name: Package Windows bundle
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path bundle/windows-copilot-key | Out-Null
+          Copy-Item aqua.exe, aqua.ico, install-windows.ps1, README.md, LICENSE bundle/
+          Copy-Item windows-copilot-key/AppxManifest.xml, windows-copilot-key/build.ps1, windows-copilot-key/launcher.cs, windows-copilot-key/README.md, windows-copilot-key/RELEASE-SETUP.txt bundle/windows-copilot-key/
+          Compress-Archive -Path bundle/* -DestinationPath "aqua-$env:RELEASE_VERSION-windows.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release
-          path: aqua.exe
+          path: |
+            aqua.exe
+            aqua-${{ inputs.version }}-windows.zip
           if-no-files-found: error
   publish:
     needs: [linux, windows]
@@ -66,6 +77,7 @@ jobs:
           - Follow timed LRC and embedded lyrics with the current line highlighted.
           - Import LRC files, customize lyrics shortcuts, and move songs to Trash.
           - Open the guide from Settings, and quit from the startup guide.
+          - The Windows ZIP includes the Copilot-key provider setup; see windows-copilot-key/README.md.
 
           Both platforms require ffplay and ffprobe on PATH. The Linux x86-64 build requires glibc 2.35 or newer.
           EOF

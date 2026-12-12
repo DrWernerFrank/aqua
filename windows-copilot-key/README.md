@@ -26,6 +26,10 @@ way, with a small launcher in place of a GUI.
 
 ## Build & install
 
+For a Windows release bundle, extract the archive and run `install-windows.ps1`
+from its root first. Then run the commands below from the extracted folder.
+The player installer does not register the Copilot-key provider automatically.
+
 ```powershell
 cd windows-copilot-key
 .\build.ps1                       # defaults
@@ -49,6 +53,7 @@ on keyboard → Custom → aqua**
   subject (`CN=aqua-player`) — `build.ps1` keeps them in sync
 - Self-signed cert: trusted once via the UAC step; fine for a
   personal machine, use a real cert to distribute
-- Rebuild when aqua's exe path changes or after updating aqua
+- Rebuild when aqua's exe path or music folder changes; replacing the player
+  executable at the same path does not require rebuilding the provider
 - This wraps the Windows build of aqua; the player itself in
   `aqua.c` is unchanged
