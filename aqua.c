@@ -3988,7 +3988,8 @@ int main(int argc, char **argv) {
         if (wait_key(wait_ms)) {
             int k = read_key();
             if (guide_open) {
-                if (k == 27 || k == '\r' || k == '\n' || k == ' ') {
+                if (k == 3 || kb_translate(k) == 'q') running = 0;
+                else if (k == 27 || k == '\r' || k == '\n' || k == ' ') {
                     guide_open = 0; save_settings(); force_full = 1;
                 }
                 draw();
