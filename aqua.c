@@ -3151,7 +3151,7 @@ static void draw(void) {
     if (cols > 200) cols = 200;
 
     int header = 2;        /* tab bar + breadcrumb/search */
-    int footer = 5;        /* divider, nowtitle, bar, help, pad */
+    int footer = 6;        /* divider, playback modes, nowtitle, bar, help, pad */
     int show_lyrics = lyrics_visible && cur >= 0 && cue_count && rows >= 10;
     if (show_lyrics) footer++;
     int list_h = rows - header - footer;
@@ -3559,6 +3559,12 @@ static void draw(void) {
     lo = emit(line, sizeof line, 0, DGRAY);
     for (int i = 0; i < cols && i < 200 && lo < (int)sizeof line - 2; i++) line[lo++] = '-';
     emit(line, sizeof line, lo, RESET);
+    flush_line(&del, row++, line);
+
+    emit(line, sizeof line, 0, "  %sShuffle: %s" RESET "   %sRepeat: %s" RESET "   " GRAY "Volume: %d%%" RESET,
+         shuffle ? AQUA : GRAY, shuffle ? "on" : "off",
+         repeat != REP_OFF ? AQUA : GRAY,
+         repeat == REP_ONE ? "one" : repeat == REP_ALL ? "all" : "off", volume);
     flush_line(&del, row++, line);
 
     if (cur >= 0) {
