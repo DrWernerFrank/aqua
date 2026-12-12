@@ -179,7 +179,7 @@ enum { SET_ACCENT, SET_BG, SET_TEXT,          /* colour rows: index col[] */
        SET_SC_XYVIEW, SET_SC_SMOOTH,
        SET_SC_COLX, SET_SC_COLY,                             /* colour rows: col[3], col[4] */
        SET_FADEIN, SET_FADEOUT, SET_KEYBINDS,
-       SET_RESET, SET_COUNT };
+       SET_GUIDE, SET_RESET, SET_COUNT };
 static const char *const set_names[SET_COUNT] = {
     "Accent color", "Background color", "Text color",
     "Seek step", "Volume step", "Start on tab", "Music folder",
@@ -189,7 +189,7 @@ static const char *const set_names[SET_COUNT] = {
     "Scope X-Y view", "Scope X-Y smoothing",
     "Scope X color (left)", "Scope Y color (right)",
     "Fade in", "Fade out", "Custom keybinds",
-    "Reset all settings"
+    "Guide", "Reset all settings"
 };
 typedef struct {
     char code[12];        /* as shown to the user */
@@ -216,6 +216,10 @@ static int  seek_step = 5;               /* seconds per arrow-key seek */
 static int  vol_step  = 5;               /* percent per volume keypress */
 static int  start_tab = TAB_TRACKS;      /* tab shown at launch */
 static int  setsel = 0;                  /* selection in the Settings tab: an index into set_vis[] */
+static int guide_open = 0, lyrics_visible = 0, import_open = 0;
+static int import_target = -1, import_len = 0;
+static char import_path[PATH_MAX] = "";
+static const char *import_msg = "";
 
 /* ---- custom keybinds ----
  * Every action keeps one key. The defaults are the keys aqua has always
@@ -225,17 +229,17 @@ static int  setsel = 0;                  /* selection in the Settings tab: an in
 enum {
     KB_PLAY, KB_NEXT, KB_PREV, KB_SEEKF, KB_SEEKB,
     KB_UP, KB_DOWN, KB_SHUFFLE, KB_REPEAT, KB_SEARCH, KB_QUIT,
-    KB_VOLUP, KB_VOLDN, KB_COUNT
+    KB_VOLUP, KB_VOLDN, KB_LYRICS, KB_IMPORT, KB_COUNT
 };
 static const char *const kb_names[KB_COUNT] = {
     "Play / pause", "Next track", "Previous track",
     "Seek forward", "Seek back", "Move up", "Move down",
     "Shuffle", "Repeat", "Search", "Quit",
-    "Volume up", "Volume down"
+    "Volume up", "Volume down", "Show lyrics", "Import lyrics"
 };
 static const int kb_def[KB_COUNT] = {
     ' ', 'n', 'b', KEY_RIGHT, KEY_LEFT,
-    KEY_UP, KEY_DOWN, 's', 'r', '/', 'q', '+', '-'
+    KEY_UP, KEY_DOWN, 's', 'r', '/', 'q', '+', '-', 'l', 'i'
 };
 static int kb_key[KB_COUNT];
 static int kb_open = 0;                  /* 1 = the keybind editor is showing */
@@ -276,6 +280,7 @@ static const char *key_name(int k, char *buf, size_t n) {
         case KEY_PGUP:       return "PgUp";
         case KEY_PGDN:       return "PgDn";
         case KEY_BTAB:       return "Shift-Tab";
+        case KEY_DELETE:     return "Delete";
         default:
             if (k >= 32 && k < 127) { snprintf(buf, n, "%c", k); return buf; }
             snprintf(buf, n, "#%d", k);
@@ -458,7 +463,7 @@ static const char *tab_name(int t) {
 
 static void load_settings(void) {
     FILE *f = fopen(settings_file, "r");
-    if (!f) return;
+    if (!f) { guide_open = 1; return; }
     char ln[PATH_MAX + 32];              /* long enough for a folder path */
     while (fgets(ln, sizeof ln, f)) {
         ln[strcspn(ln, "\r\n")] = '\0';
@@ -1365,9 +1370,56 @@ static void load_lyrics(Track *t) {
     if (!cue_count) {
         char *flat = xmalloc(LYRIC_BYTES + 1);
         flat[0] = 0;
-        if (probe_track(t, flat)) read_lyric_tags(flat);
+        if (probe_track(t, flat)) { read_lyric_tags(flat); reader_open = 0; }
         free(flat);
     }
+}
+
+static int import_lyrics(int index, const char *source) {
+    if (index < 0 || index >= ntracks || !*source) return 0;
+    char target[PATH_MAX + 5];
+    snprintf(target, sizeof target, "%s", tracks[index].path);
+    char *ext = strrchr(target, '.');
+    if (!ext) return 0;
+    strcpy(ext, ".lrc");
+#ifdef _WIN32
+    WCHAR wsource[PATH_MAX], wtarget[PATH_MAX + 5];
+    if (!utf8_to_wide(source, wsource, _countof(wsource)) ||
+        !utf8_to_wide(target, wtarget, _countof(wtarget))) return 0;
+    FILE *in = _wfopen(wsource, L"rb");
+    if (!in) return 0;
+    HANDLE out = CreateFileW(wtarget, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (out == INVALID_HANDLE_VALUE) { fclose(in); return 0; }
+#else
+    FILE *in = fopen(source, "rb");
+    if (!in) return 0;
+    int fd = open(target, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) { fclose(in); return 0; }
+    FILE *out = fdopen(fd, "wb");
+    if (!out) { close(fd); remove(target); fclose(in); return 0; }
+#endif
+    char buf[8192]; size_t count, total = 0; int ok = 1;
+    while ((count = fread(buf, 1, sizeof buf, in)) != 0) {
+        total += count;
+        if (total > LYRIC_BYTES) { ok = 0; break; }
+#ifdef _WIN32
+        DWORD written = 0;
+        if (!WriteFile(out, buf, (DWORD)count, &written, NULL) || written != count) { ok = 0; break; }
+#else
+        if (fwrite(buf, 1, count, out) != count) { ok = 0; break; }
+#endif
+    }
+    if (ferror(in) || !total) ok = 0;
+    fclose(in);
+#ifdef _WIN32
+    if (!CloseHandle(out)) ok = 0;
+    if (!ok) DeleteFileW(wtarget);
+#else
+    if (fclose(out)) ok = 0;
+    if (!ok) remove(target);
+#endif
+    if (ok && index == cur) load_lyrics(&tracks[index]);
+    return ok;
 }
 
 /* ---- metadata cache ----
@@ -3089,7 +3141,7 @@ static void draw(void) {
 
     int header = 2;        /* tab bar + breadcrumb/search */
     int footer = 5;        /* divider, nowtitle, bar, help, pad */
-    int show_lyrics = cur >= 0 && cue_count && rows >= 10;
+    int show_lyrics = lyrics_visible && cur >= 0 && cue_count && rows >= 10;
     if (show_lyrics) footer++;
     int list_h = rows - header - footer;
     if (list_h < 1) list_h = 1;
@@ -3117,6 +3169,29 @@ static void draw(void) {
     Delta del = {{0}, 0, 0};                 /* bounded output chunk */
     char line[MAX_LINE];
     int lo = 0, row = 0;
+
+    if (guide_open) {
+        char lyric_key[20], import_key[20], lyric_help[160];
+        snprintf(lyric_help, sizeof lyric_help, "  %s: show lyrics    %s: import an LRC for the selected song",
+                 key_name(kb_key[KB_LYRICS], lyric_key, sizeof lyric_key),
+                 key_name(kb_key[KB_IMPORT], import_key, sizeof import_key));
+        const char *guide[] = {
+            "  AQUA GUIDE", "", "  Up / Down: choose a track    Enter: play or pause",
+            "  Tab / Shift-Tab: browse tabs    /: search",
+            "  Left / Right: seek    N / B: next / previous",
+            lyric_help,
+            "  Delete: move the selected song to Trash (confirmation required)",
+            "  Settings: change the music folder and customize keybinds",
+            "", "  Press Enter or Esc to continue. Open this guide again in Settings."
+        };
+        for (size_t i = 0; i < sizeof guide / sizeof guide[0] && row < rows; i++) {
+            char fitted[2048];
+            emit(line, sizeof line, 0, "%s", fit_text(guide[i], fitted, sizeof fitted, cols));
+            flush_line(&del, row++, line);
+        }
+        while (row < rows) { line[0] = 0; flush_line(&del, row++, line); }
+        goto publish;
+    }
 
     if (delete_target < 0 && cur >= 0 && metadata_lyrics && reader_open) {
         if (rows > MAX_FRAME_LINES) rows = MAX_FRAME_LINES;
@@ -3223,11 +3298,8 @@ static void draw(void) {
             const char *file = track_name(&tracks[delete_target],name,sizeof name);
             emit(line,sizeof line,0,"  Trash %s?  Y / Esc",fit_text(file,fit,sizeof fit,cols>22 ? cols-22 : 1));
         } else if (delete_failed) emit(line,sizeof line,0,"  Could not move the song to Trash. Press a key.");
-        else {
-            char detail[MAX_LINE];
-            snprintf(detail,sizeof detail,"%s",line);
-            emit(line,sizeof line,0,AQUA "[Delete song]" RESET " %s",detail);
-        }
+        else if (import_open) emit(line,sizeof line,0,"  LRC path: %s", import_path);
+        else if (*import_msg) emit(line,sizeof line,0,"  %s", import_msg);
     }
     flush_line(&del, row++, line);
 
@@ -3323,6 +3395,7 @@ static void draw(void) {
                 else if (id == SET_FADEIN)    { if (fade_in  > 0) snprintf(vbuf, sizeof vbuf, "%.1fs", fade_in);  else val = "off"; }
                 else if (id == SET_FADEOUT)   { if (fade_out > 0) snprintf(vbuf, sizeof vbuf, "%.1fs", fade_out); else val = "off"; }
                 else if (id == SET_KEYBINDS)  val = "edit";
+                else if (id == SET_GUIDE)     val = "open";
                 if (id == SET_MUSIC) {               /* a path gets the rest of the line */
                     int room = cols - 19, pl = (int)strlen(lib_dir);
                     if (room < 8) room = 8;
@@ -3551,16 +3624,13 @@ static void draw(void) {
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "\xE2\x86\x91\xE2\x86\x93" GRAY " move  " DGRAY "\xE2\x86\xB5" GRAY " open  "
             DGRAY "\xE2\x87\xA5" GRAY " tabs  " DGRAY "/" GRAY " search  " DGRAY "q" GRAY " quit" RESET);
-    else
+    else {
+        char bindbuf[20];
         lo = emit(line, sizeof line, 0,
-            "  " DGRAY "\xE2\x86\x91\xE2\x86\x93" GRAY " move  " DGRAY "\xE2\x86\xB5/space" GRAY " play  "
-            DGRAY "n/b" GRAY " next/prev  " DGRAY "\xE2\x86\x90\xE2\x86\x92" GRAY " seek  "
-            DGRAY "-/+" GRAY " vol %d%%  " DGRAY "\xE2\x87\xA5" GRAY " tabs  " DGRAY "/" GRAY " search  "
-            DGRAY "s" GRAY " shuf%s  " DGRAY "r" GRAY " rep%s  " "%s" DGRAY "q" GRAY " quit" RESET,
-            volume,
-            shuffle ? AQUA " on" GRAY : "",
-            repeat == REP_ALL ? AQUA " all" GRAY : repeat == REP_ONE ? AQUA " one" GRAY : "",
-            in_album ? DGRAY "esc" GRAY " back  " : "");
+            "  " DGRAY "Up/Down" GRAY " move   " DGRAY "Enter" GRAY " play   "
+            DGRAY "Tab" GRAY " tabs   " DGRAY "%s" GRAY " lyrics   "
+            DGRAY "Settings" GRAY " guide" RESET, key_name(kb_key[KB_LYRICS], bindbuf, sizeof bindbuf));
+    }
     flush_line(&del, row++, line);
 
 publish:
@@ -3636,13 +3706,6 @@ static int read_key(void) {
     DWORD n = 0;
     while (PeekConsoleInputW(hIn, &ir, 1, &n) && n == 1) {
         ReadConsoleInputW(hIn, &ir, 1, &n);
-        if (ir.EventType == MOUSE_EVENT && !reader_open && ir.Event.MouseEvent.dwEventFlags==0
-            && ir.Event.MouseEvent.dwButtonState==FROM_LEFT_1ST_BUTTON_PRESSED) {
-            CONSOLE_SCREEN_BUFFER_INFO info;
-            COORD p = ir.Event.MouseEvent.dwMousePosition;
-            if (GetConsoleScreenBufferInfo(hOut,&info) && p.Y == info.srWindow.Top+1
-                && p.X >= info.srWindow.Left && p.X < info.srWindow.Left+13) return KEY_DELETE;
-        }
         if (reader_open && ir.EventType == MOUSE_EVENT && ir.Event.MouseEvent.dwEventFlags == MOUSE_WHEELED)
             return (SHORT)HIWORD(ir.Event.MouseEvent.dwButtonState) > 0 ? KEY_UP : KEY_DOWN;
         if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown) continue;
@@ -3655,7 +3718,7 @@ static int read_key(void) {
  * waitable, so a key wakes the loop at once instead of after a sleep. */
 static int wait_key(int ms) {
     static int mouse_enabled = 0;
-    int want_mouse = (cur >= 0 && reader_open) || (!on_album_list() && tab!=TAB_SCOPE && tab!=TAB_SETTINGS && nview);
+    int want_mouse = (cur >= 0 && reader_open);
     if (want_mouse != mouse_enabled) {
         DWORD mode;
         if (GetConsoleMode(hIn,&mode)) {
@@ -3884,6 +3947,30 @@ int main(int argc, char **argv) {
                     : (volume_waiting() || (cur >= 0 && lyric_timed && !paused)) ? 50 : PLAT_MAX_IDLE_MS;
         if (wait_key(wait_ms)) {
             int k = read_key();
+            if (guide_open) {
+                if (k == 27 || k == '\r' || k == '\n' || k == ' ') {
+                    guide_open = 0; save_settings(); force_full = 1;
+                }
+                draw();
+                continue;
+            }
+            if (import_open) {
+                if (k == 27) { import_open = 0; import_msg = "Import cancelled"; }
+                else if (k == '\r' || k == '\n') {
+                    if (import_len >= 2 && import_path[0] == '"' && import_path[import_len-1] == '"') {
+                        import_path[--import_len] = 0;
+                        memmove(import_path, import_path + 1, (size_t)import_len);
+                    }
+                    import_msg = import_lyrics(import_target, import_path) ? "Lyrics imported" : "Import failed: check path, size, and existing LRC";
+                    import_open = 0;
+                } else if (k == 8 || k == 127) {
+                    if (import_len) import_path[--import_len] = 0;
+                } else if (k >= 32 && k < 256 && import_len < (int)sizeof import_path - 1) {
+                    import_path[import_len++] = (char)k; import_path[import_len] = 0;
+                }
+                draw();
+                continue;
+            }
             if (delete_target >= 0) {
                 if (k == 'y' || k == 'Y') { delete_selected(delete_target); probe_idx=0; }
                 if (k>0) delete_target=-1;
@@ -3918,8 +4005,16 @@ int main(int argc, char **argv) {
                 draw();
                 continue;
             }
-            if (cur >= 0 && metadata_lyrics && (k == 'l' || k == 'L') && !editing && !searching && !kb_open) {
-                reader_open = 1;
+            if (cur >= 0 && (kb_translate(k) == 'l' || k == 'L') && !editing && !searching && !kb_open) {
+                if (metadata_lyrics) reader_open = 1;
+                else lyrics_visible = !lyrics_visible;
+                draw();
+                continue;
+            }
+            if (kb_translate(k) == 'i' && !searching && !editing && !kb_open && !on_album_list() &&
+                tab != TAB_SCOPE && tab != TAB_SETTINGS && nview) {
+                import_target = view[sel]; import_open = 1; import_len = 0;
+                import_path[0] = 0; import_msg = "";
                 draw();
                 continue;
             }
@@ -4054,6 +4149,8 @@ int main(int argc, char **argv) {
                             snprintf(eprev, sizeof eprev, "%s", row_color(set_row())->code);
                         } else if (set_row() == SET_KEYBINDS) {
                             kb_open = 1; kbsel = 0; kb_capture = 0; set_msg = "";
+                        } else if (set_row() == SET_GUIDE) {
+                            guide_open = 1;
                         } else if (set_row() == SET_FADEIN || set_row() == SET_FADEOUT) {
                             if (k == KEY_RIGHT) setting_step(1);
                             else {
