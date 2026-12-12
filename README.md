@@ -172,8 +172,10 @@ other (over a shared drive).
 
 On first launch, aqua shows a guide; reopen it from **Settings > Guide**.
 Press `l` while a song plays to show or hide its lyrics (or close the lyrics
-reader). Change this shortcut under **Settings > Custom keybinds**. Select a
-song and press `i` to enter the path to an LRC file; aqua copies it alongside
+reader). Change this shortcut under **Settings > Custom keybinds**.
+Timed LRC files and timestamped embedded lyrics follow playback and highlight
+the current line. Lyrics without timestamps remain manually scrollable.
+Select a song and press `i` to enter the path to an LRC file; aqua copies it alongside
 the song. An existing sidecar is preserved and must be removed or renamed
 before importing another. Press `Delete` on a selected song and confirm with
 `y` to move it to the system Trash or Recycle Bin.

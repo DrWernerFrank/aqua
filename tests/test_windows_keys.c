@@ -2,7 +2,7 @@
 #include "../aqua.c"
 #undef main
 
-int main(void) {
+int main(int argc, char **argv) {
     KEY_EVENT_RECORD key = {0};
     key.wVirtualScanCode = 0x31;
     key.wVirtualKeyCode = 'N';
@@ -56,5 +56,19 @@ int main(void) {
     DeleteFileA(sidecar);
     DeleteFileA(source);
     RemoveDirectoryA(unique);
+    if (argc > 1) {
+        char *flat = calloc(LYRIC_BYTES + 1, 1);
+        lyric_data = malloc(LYRIC_BYTES + 1);
+        cues = malloc(LYRIC_LINES * sizeof *cues);
+        if (!flat || !lyric_data || !cues) return 17;
+        track.path = argv[1];
+        if (!probe_track(&track, flat)) return 18;
+        read_lyric_tags(flat);
+        if (!lyric_timed || !cue_count) return 19;
+        free(flat);
+        free(lyric_data);
+        free(cues);
+        free(word_marks);
+    }
     return 0;
 }

@@ -1345,6 +1345,7 @@ static int probe_track(Track *t, char *flat) {
 static int probe_meta(Track *t) { return probe_track(t, NULL); }
 
 static void load_lyrics(Track *t) {
+    int was_open = reader_open;
     cue_count = lyric_timed = metadata_lyrics = reader_open = 0;
     reader_top = reader_width = 0;
     if (!lyric_data) lyric_data = xmalloc(LYRIC_BYTES + 1);
@@ -1364,15 +1365,25 @@ static void load_lyrics(Track *t) {
             size_t used = fread(lyric_data, 1, LYRIC_BYTES, f);
             fclose(f);
             lyric_data[used] = 0;
+            char *original = xstrdup(lyric_data);
             parse_lyrics(lyric_data);
+            if (!cue_count && used) { strcpy(lyric_data, original); metadata_lyrics = 1; }
+            free(original);
         }
     }
     if (!cue_count) {
+        char *sidecar_text = metadata_lyrics ? xstrdup(lyric_data) : NULL;
         char *flat = xmalloc(LYRIC_BYTES + 1);
         flat[0] = 0;
         if (probe_track(t, flat)) { read_lyric_tags(flat); reader_open = 0; }
         free(flat);
+        if (!cue_count && sidecar_text) {
+            strcpy(lyric_data, sidecar_text);
+            metadata_lyrics = 1;
+        }
+        free(sidecar_text);
     }
+    reader_open = was_open && (lyric_timed || metadata_lyrics);
 }
 
 static int import_lyrics(int index, const char *source) {
@@ -3193,6 +3204,35 @@ static void draw(void) {
         goto publish;
     }
 
+    if (delete_target < 0 && cur >= 0 && lyric_timed && reader_open) {
+        if (rows > MAX_FRAME_LINES) rows = MAX_FRAME_LINES;
+        int active = cue_at(elapsed());
+        int page = rows > 2 ? rows - 2 : 1;
+        int top = active > page / 2 ? active - page / 2 : 0;
+        if (top > cue_count - page) top = cue_count - page;
+        if (top < 0) top = 0;
+        char title[1024], visual[2048], fitted[2048];
+        const char *name = disp_title(&tracks[cur], title, sizeof title);
+        emit(line, sizeof line, 0, AQUA_B " Lyrics  " RESET "%s",
+             fit_text(visual_text(name, visual, sizeof visual), fitted, sizeof fitted, cols - 9));
+        flush_line(&del, row++, line);
+        while (row < rows - 1) {
+            int index = top + row - 1;
+            line[0] = 0;
+            if (index < cue_count) {
+                const char *text = fit_text(visual_text(cues[index].text, visual, sizeof visual),
+                                            fitted, sizeof fitted, cols > 4 ? cols - 4 : 1);
+                emit(line, sizeof line, 0, index == active ? AQUA_B "  > %s" RESET : GRAY "    %s" RESET, text);
+            }
+            flush_line(&del, row++, line);
+        }
+        if (row < rows) {
+            emit(line, sizeof line, 0, GRAY "  Timed lyrics   Left/Right seek   Space pause   Esc library" RESET);
+            flush_line(&del, row++, line);
+        }
+        goto publish;
+    }
+
     if (delete_target < 0 && cur >= 0 && metadata_lyrics && reader_open) {
         if (rows > MAX_FRAME_LINES) rows = MAX_FRAME_LINES;
         reader_page = rows > 2 ? rows-2 : 1;
@@ -3984,7 +4024,7 @@ int main(int argc, char **argv) {
                 draw();
                 continue;
             }
-            if (cur >= 0 && metadata_lyrics && reader_open) {
+            if (cur >= 0 && (metadata_lyrics || lyric_timed) && reader_open) {
                 switch (kb_translate(k)) {
                     case KEY_UP: case 'k': reader_scroll(-1); break;
                     case KEY_DOWN: case 'j': reader_scroll(1); break;
@@ -4006,8 +4046,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (cur >= 0 && (kb_translate(k) == 'l' || k == 'L') && !editing && !searching && !kb_open) {
-                if (metadata_lyrics) reader_open = 1;
-                else lyrics_visible = !lyrics_visible;
+                if (metadata_lyrics || lyric_timed) { reader_open = 1; force_full = 1; }
                 draw();
                 continue;
             }

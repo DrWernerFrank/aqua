@@ -148,6 +148,8 @@ static int cue_at(double seconds) {
 
 /* ffprobe's flat writer quotes values and escapes newlines and backslashes. */
 static void read_lyric_tags(char *flat) {
+    char *fallback = NULL;
+    cue_count = lyric_timed = metadata_lyrics = 0;
     for (char *line = flat; line && *line;) {
         char *next = strchr(line, '\n');
         if (next) *next++ = 0;
@@ -169,11 +171,27 @@ static void read_lyric_tags(char *flat) {
                 if (*s == '"' && out != lyric_data) {
                     for (char *c = lyric_data; *c; c++)
                         if (((unsigned char)*c < 32 && *c != '\r' && *c != '\n' && *c != '\t') || *c == 127) *c = ' ';
-                    metadata_lyrics = reader_open = 1;
-                    return;
+                    char *original = malloc((size_t)(out - lyric_data) + 1);
+                    if (!original) { perror("lyrics"); exit(1); }
+                    strcpy(original, lyric_data);
+                    parse_lyrics(lyric_data);
+                    if (cue_count) {
+                        free(original);
+                        free(fallback);
+                        reader_open = 0;
+                        return;
+                    }
+                    if (!fallback) fallback = original;
+                    else free(original);
                 }
             }
         }
         line = next;
+    }
+    if (fallback) {
+        strcpy(lyric_data, fallback);
+        metadata_lyrics = 1;
+        reader_open = 0;
+        free(fallback);
     }
 }

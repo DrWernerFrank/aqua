@@ -20,6 +20,8 @@ jobs:
           gcc -std=c11 -O2 -Wall -o aqua.exe aqua.c -lgdi32 -lruntimeobject -lole32 -luuid
           gcc -std=c11 -Wall tests/test_lyrics.c -o test_lyrics.exe
           ./test_lyrics.exe
+          gcc -std=c11 -Wall -Wextra tests/test_windows_keys.c -o test_windows_keys.exe -lgdi32 -lruntimeobject -lole32 -luuid
+          ./test_windows_keys.exe
       - uses: actions/upload-artifact@v4
         with:
           name: aqua-windows-lyrics
