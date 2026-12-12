@@ -1231,12 +1231,13 @@ static void probe_line(Track *t, char *line) {
     else if (strcasecmp(key, "TAG:track") == 0)   t->trackno = atoi(val);  /* "3/12" -> 3 */
 }
 
+#include "lyrics.h"
 #ifdef _WIN32
-static int probe_meta(Track *t) {
+static int probe_track(Track *t, char *flat) {
     WCHAR cmd[PATH_MAX + 256], wpath[PATH_MAX];
-    const WCHAR prefix[] = L"ffprobe -v error -show_entries "
+    const WCHAR *prefix = flat ? L"ffprobe -v error -show_entries format_tags:stream_tags -of flat -i " : L"ffprobe -v error -show_entries "
         L"format=duration:format_tags=title,artist,album,track,TITLE,ARTIST,ALBUM,TRACK "
-        L"-of default=noprint_wrappers=1 ";
+        L"-of default=noprint_wrappers=1 -i ";
     if (!utf8_to_wide(t->path, wpath, PATH_MAX) || wcslen(prefix) >= _countof(cmd)) return 0;
     wcscpy(cmd, prefix);
     quote_arg_w(cmd, _countof(cmd), wcslen(cmd), wpath);
@@ -1267,9 +1268,16 @@ static int probe_meta(Track *t) {
     /* read the whole answer, then reap */
     int definitive = 0;
     char buf[1024], line[1024];
-    size_t lin = 0;
+    size_t lin = 0, used = 0;
     DWORD n;
     while (ReadFile(rd, buf, sizeof buf, &n, NULL) && n) {
+        if (flat) {
+            size_t copy = n < LYRIC_BYTES-used ? n : LYRIC_BYTES-used;
+            memcpy(flat+used, buf, copy);
+            used += copy;
+            flat[used] = 0;
+            continue;
+        }
         for (DWORD i = 0; i < n; i++) {
             char c = buf[i];
             if (c != '\n' && lin + 1 < sizeof line) line[lin++] = c;
@@ -1284,11 +1292,11 @@ static int probe_meta(Track *t) {
     CloseHandle(pi.hProcess);
     CloseHandle(rd);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    apply_group(t);
+    if (!flat) apply_group(t);
     return definitive;
 }
 #else
-static int probe_meta(Track *t) {
+static int probe_track(Track *t, char *flat) {
     int fds[2];
     if (pipe(fds) != 0) return 0;
     pid_t pid = fork();
@@ -1300,8 +1308,8 @@ static int probe_meta(Track *t) {
         int n = open("/dev/null", O_WRONLY);
         if (n >= 0) dup2(n, STDERR_FILENO);
         execlp("ffprobe", "ffprobe", "-v", "error", "-show_entries",
-               "format=duration:format_tags=title,artist,album,track,TITLE,ARTIST,ALBUM,TRACK",
-               "-of", "default=noprint_wrappers=1", t->path, (char *)NULL);
+               flat ? "format_tags:stream_tags" : "format=duration:format_tags=title,artist,album,track,TITLE,ARTIST,ALBUM,TRACK",
+               "-of", flat ? "flat" : "default=noprint_wrappers=1", "-i", t->path, (char *)NULL);
         _exit(127);                    /* ffprobe missing */
     }
     close(fds[1]);
@@ -1309,7 +1317,11 @@ static int probe_meta(Track *t) {
     FILE *p = fdopen(fds[0], "r");
     if (p) {
         char line[1024];
-        while (fgets(line, sizeof line, p)) probe_line(t, line);
+        if (flat) {
+            size_t used = fread(flat, 1, LYRIC_BYTES, p);
+            flat[used] = 0;
+            while (fread(line, 1, sizeof line, p)) {}
+        } else while (fgets(line, sizeof line, p)) probe_line(t, line);
         fclose(p);
         int st = 0;
         if (waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) != 127)
@@ -1318,11 +1330,46 @@ static int probe_meta(Track *t) {
         close(fds[0]);
         waitpid(pid, NULL, 0);
     }
-    apply_group(t);
+    if (!flat) apply_group(t);
     return definitive;
 }
 #endif
 
+static int probe_meta(Track *t) { return probe_track(t, NULL); }
+
+static void load_lyrics(Track *t) {
+    cue_count = lyric_timed = plain_line = 0;
+    if (!lyric_data) lyric_data = xmalloc(LYRIC_BYTES + 1);
+    if (!cues) cues = xmalloc(LYRIC_LINES * sizeof *cues);
+    char sidecar[PATH_MAX + 5];
+    snprintf(sidecar, sizeof sidecar, "%s", t->path);
+    char *ext = strrchr(sidecar, '.');
+    if (ext) {
+        strcpy(ext, ".lrc");
+#ifdef _WIN32
+        WCHAR wide[PATH_MAX + 5];
+        FILE *f = utf8_to_wide(sidecar, wide, _countof(wide)) ? _wfopen(wide, L"rb") : NULL;
+#else
+        FILE *f = fopen(sidecar, "rb");
+#endif
+        if (f) {
+            size_t used = fread(lyric_data, 1, LYRIC_BYTES, f);
+            fclose(f);
+            lyric_data[used] = 0;
+            parse_lyrics(lyric_data, 0);
+        }
+    }
+    if (!cue_count) {
+        char *flat = xmalloc(LYRIC_BYTES + 1);
+        flat[0] = 0;
+        if (probe_track(t, flat)) read_lyric_tags(flat);
+        free(flat);
+    }
+}
+
+#ifdef _WIN32
+#include "lyric_island.h"
+#endif
 /* ---- metadata cache ----
  * Linux: ~/.cache/aqua/library.tsv (settings in ~/.config/aqua/settings)
  * Windows: %LOCALAPPDATA%\aqua\library.tsv (settings beside it). The format
@@ -1935,6 +1982,7 @@ static void start_ffplay(int idx, double startpos) {
 static void play_track(int idx, double startpos) {
     if (idx < 0 || idx >= ntracks) return;
     stop_child();
+    if (cur != idx || startpos <= 0) load_lyrics(&tracks[idx]);
     cur = idx;
     play_gen++;
     base_elapsed = startpos > 0 ? startpos : 0;
@@ -2977,6 +3025,8 @@ static void draw(void) {
 
     int header = 2;        /* tab bar + breadcrumb/search */
     int footer = 5;        /* divider, nowtitle, bar, help, pad */
+    int show_lyrics = cur >= 0 && cue_count && rows >= 10;
+    if (show_lyrics) footer++;
     int list_h = rows - header - footer;
     if (list_h < 1) list_h = 1;
     if (list_h > MAX_LIST_ROWS) list_h = MAX_LIST_ROWS;
@@ -3315,6 +3365,21 @@ static void draw(void) {
             state, shown_now);
         flush_line(&del, row++, line);
 
+        int active = cue_at(el);
+        const char *lyric = active >= 0 ? cues[active].text : "";
+        double age = active >= 0 && lyric_timed ? el - cues[active].time : 1;
+        int slide = age < .3 ? (int)((.3-age)*20) : 0;
+        if (show_lyrics) {
+            char visual[4096], fit[2048];
+            const char *hint = lyric_timed ? "" : "[ / ]  ";
+            const char *shown = visual_text(lyric, visual, sizeof visual);
+            emit(line, sizeof line, 0, "  " GRAY "%s" AQUA_B "%*s%s" RESET, hint, slide, "",
+                 fit_text(shown, fit, sizeof fit, cols-3-slide-(int)strlen(hint)));
+            flush_line(&del, row++, line);
+        }
+#ifdef _WIN32
+        update_island(lyric_timed ? lyric : NULL, slide);
+#endif
         /* progress bar */
         int bar_w = cols - 20;
         if (bar_w < 4) bar_w = 4;
@@ -3328,6 +3393,9 @@ static void draw(void) {
         emit(line, sizeof line, lo, " " GRAY "%5s" RESET, d);
         flush_line(&del, row++, line);
     } else {
+#ifdef _WIN32
+        update_island(NULL, 0);
+#endif
         emit(line, sizeof line, 0, "  " GRAY "Nothing playing" RESET);
         flush_line(&del, row++, line);
         line[0] = '\0';
@@ -3657,6 +3725,11 @@ int main(int argc, char **argv) {
 
     int running = 1;
     while (running && !g_stop && !instance_quit_requested()) {
+#ifdef _WIN32
+        MSG island_msg;
+        while (island && PeekMessageW(&island_msg, island, 0, 0, PM_REMOVE))
+            DispatchMessageW(&island_msg);
+#endif
         media_keys_poll();
         /* reap a naturally-finished track -> advance */
         if (child_finished()) {
@@ -3678,9 +3751,13 @@ int main(int argc, char **argv) {
          * steady progress; otherwise sleep until a key arrives (POSIX) or a
          * short tick (Windows: fades and audio-session retries need it). */
         int wait_ms = probing ? 0 : moving ? PLAT_SCOPE_MS
-                    : volume_waiting() ? 50 : PLAT_MAX_IDLE_MS;
+                    : (volume_waiting() || (cur >= 0 && lyric_timed && !paused)) ? 50 : PLAT_MAX_IDLE_MS;
         if (wait_key(wait_ms)) {
             int k = read_key();
+            if (cur >= 0 && !lyric_timed && cue_count && !searching && !editing && !kb_capture) {
+                if (k == '[' && plain_line > 0) plain_line--;
+                if (k == ']' && plain_line+1 < cue_count) plain_line++;
+            }
             int alist = on_album_list();
 
             if (kb_open) {
@@ -4008,6 +4085,12 @@ int main(int argc, char **argv) {
     save_cache();          /* persist anything probed this session */
     media_keys_release();
     free_arena();          /* track strings: one bulk release, no per-string frees */
+    free(lyric_data);
+    free(cues);
+#ifdef _WIN32
+    if (island) DestroyWindow(island);
+    if (island_font) DeleteObject(island_font);
+#endif
     free_intern();
 #ifdef _WIN32
     if (tracks) { VirtualFree(tracks, 0, MEM_RELEASE); tracks = NULL; }

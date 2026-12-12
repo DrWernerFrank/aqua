@@ -1,9 +1,8 @@
 # ♬ aqua
 
 A tiny, fast terminal music player with a shared C codebase for Linux and
-Windows, no GUI — it shells out to **ffplay** for audio and uses
-**ffprobe** for track lengths. Minimal aqua/black/gray interface, no
-animations.
+Windows, with a floating lyrics window on Windows — it shells out to **ffplay** for audio and uses
+**ffprobe** for track lengths. Minimal aqua/black/gray interface.
 
 ```
   ♬ AQUA   1024 tracks
@@ -65,6 +64,16 @@ animations.
   implementation loaded from the system GLib/GIO runtime
 - **Compact library storage** — repeated names (artist, album, folder) are
   stored once and shared, and the cache is released after startup
+
+### Lyrics
+
+Place a UTF-8 sidecar beside the audio, for example `Kerala.lrc` beside
+`Kerala.flac`. Aqua follows its line timestamps, including repeated
+timestamps and the LRC offset tag. If the sidecar has no usable timed lyrics,
+Aqua looks for lyrics in the audio file’s format and stream tags.
+Timed lines slide into the playback footer as the song plays. On Windows
+they also appear above other windows. Drag the letters to move them.
+For untimed embedded lyrics, use `[` and `]` to read the previous or next line.
 
 ## Downloads
 
