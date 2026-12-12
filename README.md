@@ -71,9 +71,11 @@ Place a UTF-8 sidecar beside the audio, for example `Kerala.lrc` beside
 `Kerala.flac`. Aqua follows its line timestamps, including repeated
 timestamps and the LRC offset tag. If the sidecar has no usable timed lyrics,
 Aqua looks for lyrics in the audio file’s format and stream tags.
-Timed lines slide into the playback footer as the song plays. On Windows
-they also appear above other windows. Drag the letters to move them.
-For untimed embedded lyrics, use `[` and `]` to read the previous or next line.
+A matching LRC animates in the footer and in a draggable Windows desktop
+window above other apps. Between cues, the window shows the track title.
+Embedded lyrics open automatically in a full-player reader, preserving the
+stored text and stanza breaks. Use arrows, Page Up/Down, Home/End, or the
+Windows mouse wheel to scroll. Esc returns to the library and L reopens the reader.
 
 ## Downloads
 

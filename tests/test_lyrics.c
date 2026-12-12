@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -9,25 +10,34 @@
 #include <strings.h>
 #endif
 #include "../lyrics.h"
+#include "../lyrics_reader.h"
 
 int main(void) {
     lyric_data = malloc(LYRIC_BYTES+1);
     cues = malloc(LYRIC_LINES*sizeof *cues);
     assert(lyric_data && cues);
     char sidecar[] = "\xef\xbb\xbf[01:01.50][00:02.2]chorus\r\n[00:05]\n[offset:+200]";
-    parse_lyrics(sidecar, 0);
+    parse_lyrics(sidecar);
     assert(lyric_timed && cue_count == 3);
     assert(cue_at(1.99) == -1 && cue_at(2.01) == 0);
     assert(!*cues[cue_at(10)].text && !strcmp(cues[cue_at(62)].text,"chorus"));
     char invalid[] = "[ar:artist]\n[00:99]bad";
-    parse_lyrics(invalid,0);
+    parse_lyrics(invalid);
     assert(!cue_count);
     char tags[] = "format.tags.lyrics_eng=\"First\\nSecond \\\"quoted\\\"\"\n";
     read_lyric_tags(tags);
-    assert(!lyric_timed && cue_count == 2 && !strcmp(cues[1].text,"Second \"quoted\""));
-    char tagged_lrc[] = "streams.stream.0.tags.LYRICS=\"heading\\n[00:02]two\\n[00:01]one\"";
-    read_lyric_tags(tagged_lrc);
-    assert(lyric_timed && cue_count == 2 && !strcmp(cues[cue_at(1)].text,"one"));
+    assert(metadata_lyrics && reader_open && !strcmp(lyric_data,"First\nSecond \"quoted\""));
+    char tag[] = "format.tags.LYRICS=\"  Verse\\r\\n\\r\\n[00:02]two\"";
+    read_lyric_tags(tag);
+    reader_layout(20);
+    assert(reader_count == 3 && reader_rows[1].bytes == 0);
+    assert(!strncmp(reader_rows[0].start,"  Verse",7));
+    assert(!strcmp(reader_rows[2].start,"[00:02]two"));
+    reader_layout(5);
+    reader_page = 2;
+    reader_scroll(100);
+    assert(reader_count > 3 && reader_top == reader_count-2);
+    free(reader_rows);
     free(cues);
     free(lyric_data);
     return 0;

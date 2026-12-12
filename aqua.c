@@ -1232,6 +1232,7 @@ static void probe_line(Track *t, char *line) {
 }
 
 #include "lyrics.h"
+#include "lyrics_reader.h"
 #ifdef _WIN32
 static int probe_track(Track *t, char *flat) {
     WCHAR cmd[PATH_MAX + 256], wpath[PATH_MAX];
@@ -1338,7 +1339,8 @@ static int probe_track(Track *t, char *flat) {
 static int probe_meta(Track *t) { return probe_track(t, NULL); }
 
 static void load_lyrics(Track *t) {
-    cue_count = lyric_timed = plain_line = 0;
+    cue_count = lyric_timed = metadata_lyrics = reader_open = 0;
+    reader_top = reader_width = 0;
     if (!lyric_data) lyric_data = xmalloc(LYRIC_BYTES + 1);
     if (!cues) cues = xmalloc(LYRIC_LINES * sizeof *cues);
     char sidecar[PATH_MAX + 5];
@@ -1356,7 +1358,7 @@ static void load_lyrics(Track *t) {
             size_t used = fread(lyric_data, 1, LYRIC_BYTES, f);
             fclose(f);
             lyric_data[used] = 0;
-            parse_lyrics(lyric_data, 0);
+            parse_lyrics(lyric_data);
         }
     }
     if (!cue_count) {
@@ -3054,6 +3056,40 @@ static void draw(void) {
     char line[MAX_LINE];
     int lo = 0, row = 0;
 
+    if (cur >= 0 && metadata_lyrics && reader_open) {
+#ifdef _WIN32
+        update_island(NULL, 0);
+#endif
+        if (rows > MAX_FRAME_LINES) rows = MAX_FRAME_LINES;
+        reader_page = rows > 2 ? rows-2 : 1;
+        reader_layout(cols > 4 ? cols-4 : 1);
+        reader_scroll(0);
+        char title[1024], visual[2048], fitted[2048];
+        const char *name = disp_title(&tracks[cur],title,sizeof title);
+        emit(line,sizeof line,0,AQUA_B " Lyrics  " RESET "%s",
+             fit_text(visual_text(name,visual,sizeof visual),fitted,sizeof fitted,cols-9));
+        flush_line(&del,row++,line);
+        while (row < rows-1) {
+            int index = reader_top+row-1;
+            line[0] = 0;
+            if (index < reader_count) {
+                ReaderRow item = reader_rows[index];
+                char slice[1024];
+                snprintf(slice,sizeof slice,"%.*s",(int)item.bytes,item.start);
+                emit(line,sizeof line,0,"  %s",visual_text(slice,visual,sizeof visual));
+            }
+            flush_line(&del,row++,line);
+        }
+        if (row < rows) {
+            char help[160];
+            snprintf(help,sizeof help," %d/%d   Up/Down scroll   PgUp/PgDn page   Esc library   Space pause",
+                     reader_top+1,reader_count);
+            emit(line,sizeof line,0,GRAY "%s" RESET,fit_text(help,fitted,sizeof fitted,cols));
+            flush_line(&del,row++,line);
+        }
+        goto publish;
+    }
+
     /* ---- tab bar ---- */
     const char *t_tracks  = (tab == TAB_TRACKS)  ? INVAQ " Tracks "  RESET : DGRAY " Tracks "  RESET;
     const char *t_albums  = (tab == TAB_ALBUMS)  ? INVAQ " Albums "  RESET : DGRAY " Albums "  RESET;
@@ -3371,14 +3407,13 @@ static void draw(void) {
         int slide = age < .3 ? (int)((.3-age)*20) : 0;
         if (show_lyrics) {
             char visual[4096], fit[2048];
-            const char *hint = lyric_timed ? "" : "[ / ]  ";
             const char *shown = visual_text(lyric, visual, sizeof visual);
-            emit(line, sizeof line, 0, "  " GRAY "%s" AQUA_B "%*s%s" RESET, hint, slide, "",
-                 fit_text(shown, fit, sizeof fit, cols-3-slide-(int)strlen(hint)));
+            emit(line, sizeof line, 0, "  " AQUA_B "%*s%s" RESET, slide, "",
+                 fit_text(shown, fit, sizeof fit, cols-3-slide));
             flush_line(&del, row++, line);
         }
 #ifdef _WIN32
-        update_island(lyric_timed ? lyric : NULL, slide);
+        update_island(lyric_timed ? (*lyric ? lyric : dtitle) : NULL, slide);
 #endif
         /* progress bar */
         int bar_w = cols - 20;
@@ -3450,6 +3485,7 @@ static void draw(void) {
             in_album ? DGRAY "esc" GRAY " back  " : "");
     flush_line(&del, row++, line);
 
+publish:
     /* wipe leftovers below a shortened frame, then publish the delta */
     if (full && row < rows) {
         if (!del.wrote) { del.n = emit(del.buf, sizeof del.buf, del.n, "\033[?2026h"); del.wrote = 1; }
@@ -3521,6 +3557,8 @@ static int read_key(void) {
     DWORD n = 0;
     while (PeekConsoleInputW(hIn, &ir, 1, &n) && n == 1) {
         ReadConsoleInputW(hIn, &ir, 1, &n);
+        if (reader_open && ir.EventType == MOUSE_EVENT && ir.Event.MouseEvent.dwEventFlags == MOUSE_WHEELED)
+            return (SHORT)HIWORD(ir.Event.MouseEvent.dwButtonState) > 0 ? KEY_UP : KEY_DOWN;
         if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown) continue;
         return key_from_event(&ir.Event.KeyEvent);
     }
@@ -3530,10 +3568,20 @@ static int read_key(void) {
 /* wait up to ms for a key; 1 = one is ready. The console input handle is
  * waitable, so a key wakes the loop at once instead of after a sleep. */
 static int wait_key(int ms) {
-    if (_kbhit()) return 1;
-    if (ms <= 0) return 0;
-    if (WaitForSingleObject(hIn, (DWORD)ms) == WAIT_FAILED) Sleep((DWORD)ms);
-    return _kbhit();
+    static int mouse_enabled = 0;
+    int want_mouse = cur >= 0 && reader_open;
+    if (want_mouse != mouse_enabled) {
+        DWORD mode;
+        if (GetConsoleMode(hIn,&mode)) {
+            if (want_mouse) mode = (mode | ENABLE_EXTENDED_FLAGS | ENABLE_MOUSE_INPUT) & ~ENABLE_QUICK_EDIT_MODE;
+            else mode = (mode & ~(ENABLE_MOUSE_INPUT | ENABLE_QUICK_EDIT_MODE)) | (orig_in_mode & ENABLE_QUICK_EDIT_MODE);
+            SetConsoleMode(hIn,mode);
+        }
+        mouse_enabled = want_mouse;
+    }
+    DWORD status = WaitForSingleObject(hIn,(DWORD)ms);
+    if (status == WAIT_FAILED) Sleep((DWORD)ms);
+    return status == WAIT_OBJECT_0;
 }
 #else
 static int read_byte(void) {
@@ -3754,9 +3802,31 @@ int main(int argc, char **argv) {
                     : (volume_waiting() || (cur >= 0 && lyric_timed && !paused)) ? 50 : PLAT_MAX_IDLE_MS;
         if (wait_key(wait_ms)) {
             int k = read_key();
-            if (cur >= 0 && !lyric_timed && cue_count && !searching && !editing && !kb_capture) {
-                if (k == '[' && plain_line > 0) plain_line--;
-                if (k == ']' && plain_line+1 < cue_count) plain_line++;
+            if (cur >= 0 && metadata_lyrics && reader_open) {
+                switch (k) {
+                    case KEY_UP: case 'k': reader_scroll(-1); break;
+                    case KEY_DOWN: case 'j': reader_scroll(1); break;
+                    case KEY_PGUP: reader_scroll(-reader_page); break;
+                    case KEY_PGDN: reader_scroll(reader_page); break;
+                    case KEY_HOME: case 'g': reader_top = 0; break;
+                    case KEY_END: case 'G': reader_top = reader_count; break;
+                    case 27: case 'l': reader_open = 0; force_full = 1; break;
+                    case ' ': case 'p': toggle_pause(); break;
+                    case 'n': next_track(); break;
+                    case 'b': prev_track(); break;
+                    case KEY_LEFT: seek(-seek_step); break;
+                    case KEY_RIGHT: seek(seek_step); break;
+                    case '-': set_volume(-vol_step); break;
+                    case '+': case '=': set_volume(vol_step); break;
+                    case 'q': case 3: running = 0; break;
+                }
+                draw();
+                continue;
+            }
+            if (cur >= 0 && metadata_lyrics && k == 'l' && !editing && !searching && !kb_open) {
+                reader_open = 1;
+                draw();
+                continue;
             }
             int alist = on_album_list();
 
@@ -4085,6 +4155,7 @@ int main(int argc, char **argv) {
     save_cache();          /* persist anything probed this session */
     media_keys_release();
     free_arena();          /* track strings: one bulk release, no per-string frees */
+    free(reader_rows);
     free(lyric_data);
     free(cues);
 #ifdef _WIN32

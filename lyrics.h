@@ -4,7 +4,7 @@
 typedef struct { double time; char *text; int order; } LyricCue;
 static char *lyric_data;
 static LyricCue *cues;
-static int cue_count, lyric_timed, plain_line;
+static int cue_count, lyric_timed, metadata_lyrics, reader_open;
 
 static char *timestamp(char *p, double *value) {
     if (*p++ != '[' || !isdigit((unsigned char)*p)) return NULL;
@@ -35,10 +35,10 @@ static int cue_compare(const void *a, const void *b) {
     return x->order - y->order;
 }
 
-static void parse_lyrics(char *p, int allow_plain) {
+static void parse_lyrics(char *p) {
     double offset = 0;
     int nonempty = 0;
-    cue_count = lyric_timed = plain_line = 0;
+    cue_count = lyric_timed = 0;
     if (!strncmp(p, "\xef\xbb\xbf", 3)) p += 3;
     while (*p && cue_count < LYRIC_LINES) {
         char *line = p;
@@ -64,25 +64,18 @@ static void parse_lyrics(char *p, int allow_plain) {
         if (cue_count > first) {
             for (int i = first; i < cue_count; i++) cues[i].text = line;
             if (*line) nonempty = 1;
-        } else if (allow_plain && *line && !(*line == '[' && strchr(line, ':') && strchr(line, ']'))) {
-            cues[cue_count] = (LyricCue){-1, line, cue_count};
-            cue_count++;
+
         }
     }
     if (nonempty) {
-        int kept = 0;
-        for (int i = 0; i < cue_count; i++)
-            if (cues[i].time >= 0) cues[kept++] = cues[i];
-        cue_count = kept;
         lyric_timed = 1;
         qsort(cues, cue_count, sizeof *cues, cue_compare);
         for (int i = 0; i < cue_count; i++) cues[i].time -= offset;
-    } else if (!allow_plain) cue_count = 0;
+    } else cue_count = 0;
 }
 
 static int cue_at(double seconds) {
     if (!cue_count) return -1;
-    if (!lyric_timed) return plain_line;
     int lo = 0, hi = cue_count;
     while (lo < hi) {
         int mid = lo + (hi-lo)/2;
@@ -107,14 +100,16 @@ static void read_lyric_tags(char *flat) {
                 while (*s && *s != '"') {
                     if (*s == '\\' && s[1]) {
                         s++;
-                        *out++ = *s == 'n' ? '\n' : *s == 'r' ? '\r' : *s == 't' ? ' ' : *s;
+                        *out++ = *s == 'n' ? '\n' : *s == 'r' ? '\r' : *s == 't' ? '\t' : *s;
                         s++;
                     } else *out++ = *s++;
                 }
                 *out = 0;
                 if (*s == '"' && out != lyric_data) {
-                    parse_lyrics(lyric_data, 1);
-                    if (cue_count) return;
+                    for (char *c = lyric_data; *c; c++)
+                        if (((unsigned char)*c < 32 && *c != '\r' && *c != '\n' && *c != '\t') || *c == 127) *c = ' ';
+                    metadata_lyrics = reader_open = 1;
+                    return;
                 }
             }
         }
