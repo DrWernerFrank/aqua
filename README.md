@@ -1,7 +1,7 @@
 # ♬ aqua
 
 A tiny, fast terminal music player with a shared C codebase for Linux and
-Windows, with a floating lyrics window on Windows — it shells out to **ffplay** for audio and uses
+Windows, — it shells out to **ffplay** for audio and uses
 **ffprobe** for track lengths. Minimal aqua/black/gray interface.
 
 ```
@@ -71,13 +71,11 @@ Place a UTF-8 sidecar beside the audio, for example `Kerala.lrc` beside
 `Kerala.flac`. Aqua follows its line timestamps, including repeated
 timestamps and the LRC offset tag. If the sidecar has no usable timed lyrics,
 Aqua looks for lyrics in the audio file’s format and stream tags.
-A matching LRC animates in the footer and in a draggable Windows desktop
-window above other apps. Enhanced LRC word timestamps guide the letter highlight.
-For line-only LRC, Aqua interpolates between adjacent line timestamps. Between
-cues, the window shows the track title. Single clicks pass through. Double-click
-the text to edit, drag to move, and scroll over it to resize. Clicking outside
-locks it. Right-click the text for font, resize, hide for this song, or remove.
-Press `i` to restore or toggle it (Settings → Custom keybinds).
+During playback the current LRC line appears inside Aqua, below the song title.
+The sung letters change color using enhanced LRC word timestamps when available.
+For line-only LRC, Aqua estimates the highlight between adjacent line timestamps.
+Pause freezes the highlight and seeking updates it immediately.
+
 Embedded lyrics open automatically in a full-player reader, preserving the
 stored text and stanza breaks. Use arrows, Page Up/Down, Home/End, or the
 Windows mouse wheel to scroll. Esc returns to the library and L reopens the reader.

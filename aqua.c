@@ -179,9 +179,6 @@ enum { SET_ACCENT, SET_BG, SET_TEXT,          /* colour rows: index col[] */
        SET_SC_XYVIEW, SET_SC_SMOOTH,
        SET_SC_COLX, SET_SC_COLY,                             /* colour rows: col[3], col[4] */
        SET_FADEIN, SET_FADEOUT, SET_KEYBINDS,
-#ifdef _WIN32
-       SET_ISLAND, SET_ISLAND_FONT, SET_ISLAND_SIZE,
-#endif
        SET_RESET, SET_COUNT };
 static const char *const set_names[SET_COUNT] = {
     "Accent color", "Background color", "Text color",
@@ -192,9 +189,6 @@ static const char *const set_names[SET_COUNT] = {
     "Scope X-Y view", "Scope X-Y smoothing",
     "Scope X color (left)", "Scope Y color (right)",
     "Fade in", "Fade out", "Custom keybinds",
-#ifdef _WIN32
-    "Floating lyrics", "Lyrics font", "Lyrics size",
-#endif
     "Reset all settings"
 };
 typedef struct {
@@ -231,32 +225,18 @@ static int  setsel = 0;                  /* selection in the Settings tab: an in
 enum {
     KB_PLAY, KB_NEXT, KB_PREV, KB_SEEKF, KB_SEEKB,
     KB_UP, KB_DOWN, KB_SHUFFLE, KB_REPEAT, KB_SEARCH, KB_QUIT,
-    KB_VOLUP, KB_VOLDN,
-#ifdef _WIN32
-    KB_ISLAND,
-#endif
-    KB_COUNT
+    KB_VOLUP, KB_VOLDN, KB_COUNT
 };
 static const char *const kb_names[KB_COUNT] = {
     "Play / pause", "Next track", "Previous track",
     "Seek forward", "Seek back", "Move up", "Move down",
     "Shuffle", "Repeat", "Search", "Quit",
-    "Volume up", "Volume down",
-#ifdef _WIN32
-    "Show / remove floating lyrics"
-#endif
+    "Volume up", "Volume down"
 };
 static const int kb_def[KB_COUNT] = {
     ' ', 'n', 'b', KEY_RIGHT, KEY_LEFT,
-    KEY_UP, KEY_DOWN, 's', 'r', '/', 'q', '+', '-',
-#ifdef _WIN32
-    'i'
-#endif
+    KEY_UP, KEY_DOWN, 's', 'r', '/', 'q', '+', '-'
 };
-#ifdef _WIN32
-static int island_size = 15, island_face, island_removed, island_hidden;
-static void island_style(int size, int face);
-#endif
 static int kb_key[KB_COUNT];
 static int kb_open = 0;                  /* 1 = the keybind editor is showing */
 static int kbsel = 0;                    /* selection in the keybind editor */
@@ -490,11 +470,6 @@ static void load_settings(void) {
         if      (!strcmp(ln, "accent"))     set_color(&col[SET_ACCENT], v);
         else if (!strcmp(ln, "background")) set_color(&col[SET_BG], v);
         else if (!strcmp(ln, "text"))       set_color(&col[SET_TEXT], v);
-#ifdef _WIN32
-        else if (!strcmp(ln, "lyric_size")) { if (n>=9 && n<=60) island_size=n; }
-        else if (!strcmp(ln, "lyric_face")) { if (n>=0 && n<5) island_face=n; }
-        else if (!strcmp(ln, "lyric_removed")) island_removed=n!=0;
-#endif
         else if (!strcmp(ln, "seek"))       seek_step = cycle_opt(seek_opts, 5, n, 0);
         else if (!strcmp(ln, "volstep"))    vol_step  = cycle_opt(vol_opts, 4, n, 0);
         else if (!strcmp(ln, "start"))      { if (n >= 0 && n < 4) start_tab = n; }
@@ -534,9 +509,6 @@ static void save_settings(void) {
     fprintf(f, "scope=%d\nscmode=%d\nscspan=%d\nscgain=%d\nsctrig=%d\nscstyle=%d\nscfps=%d\nscdelay=%d\n",
             scope_on, sc_mode, sc_span, sc_gain, sc_trig, sc_blocks, sc_fps, sc_delay);
     fprintf(f, "sccolx=%s\nsccoly=%s\nscsmooth=%d\nscxyview=%d\n", col[3].code, col[4].code, sc_smooth, sc_xyview);
-#ifdef _WIN32
-    fprintf(f,"lyric_size=%d\nlyric_face=%d\nlyric_removed=%d\n",island_size,island_face,island_removed);
-#endif
     fprintf(f, "fadein=%.2f\nfadeout=%.2f\n", fade_in, fade_out);
     for (int i = 0; i < KB_COUNT; i++) fprintf(f, "bind_%d=%d\n", i, kb_key[i]);
     if (music_dir[0]) fprintf(f, "music=%s\nmusicfrom=%s\n", music_dir, music_from);
@@ -546,11 +518,6 @@ static void save_settings(void) {
 /* change the selected option row by one step (dir = +1 / -1) */
 static void setting_step(int dir) {
     switch (set_row()) {
-#ifdef _WIN32
-        case SET_ISLAND: island_removed = !island_removed; island_hidden = 0; break;
-        case SET_ISLAND_FONT: island_style(island_size,(island_face+dir+5)%5); break;
-        case SET_ISLAND_SIZE: island_style(island_size+dir,island_face); break;
-#endif
         case SET_SEEK:    seek_step = cycle_opt(seek_opts, 5, seek_step, dir); break;
         case SET_VOLSTEP: vol_step  = cycle_opt(vol_opts, 4, vol_step, dir); break;
         case SET_START:   start_tab = (start_tab + dir + 4) % 4; break;
@@ -574,10 +541,6 @@ static void setting_step(int dir) {
 
 static void settings_reset(void) {
     for (int i = 0; i < 5; i++) set_color(&col[i], col[i].def);
-#ifdef _WIN32
-    island_removed = island_hidden = 0;
-    island_style(15,0);
-#endif
     seek_step = 5; vol_step = 5; start_tab = TAB_TRACKS;
     sc_mode = 0; sc_span = 50; sc_gain = 0; sc_trig = 1; sc_blocks = 0; sc_fps = 30; sc_delay = 200; sc_smooth = 3; sc_xyview = 1;
     fade_in = fade_out = 0; kb_defaults(); kb_open = 0; kb_capture = 0;
@@ -1407,9 +1370,6 @@ static void load_lyrics(Track *t) {
     }
 }
 
-#ifdef _WIN32
-#include "lyric_island.h"
-#endif
 /* ---- metadata cache ----
  * Linux: ~/.cache/aqua/library.tsv (settings in ~/.config/aqua/settings)
  * Windows: %LOCALAPPDATA%\aqua\library.tsv (settings beside it). The format
@@ -2022,9 +1982,6 @@ static void start_ffplay(int idx, double startpos) {
 static void play_track(int idx, double startpos) {
     if (idx < 0 || idx >= ntracks) return;
     stop_child();
-#ifdef _WIN32
-    if (cur != idx) island_hidden = 0;
-#endif
     if (cur != idx || startpos <= 0) load_lyrics(&tracks[idx]);
     cur = idx;
     play_gen++;
@@ -2273,7 +2230,7 @@ static void next_track(void) {
     if (nqueue == 0) return;
     int p = queue_pos(cur);                 /* -1 if current isn't in the queue */
     int pos = p + 1;                        /* p<0 -> start at 0 */
-    if (pos >= nqueue) { if (repeat == REP_OFF) { stop_child(); cur = -1; return; } pos = 0; }
+    if (pos >= nqueue) { if (repeat == REP_OFF) { stop_child(); cur = -1; reader_open = 0; return; } pos = 0; }
     play_track(queue[pos], 0);
     select_in_view(queue[pos]);
 }
@@ -3162,9 +3119,6 @@ static void draw(void) {
     int lo = 0, row = 0;
 
     if (delete_target < 0 && cur >= 0 && metadata_lyrics && reader_open) {
-#ifdef _WIN32
-        update_island(NULL, 0, 0);
-#endif
         if (rows > MAX_FRAME_LINES) rows = MAX_FRAME_LINES;
         reader_page = rows > 2 ? rows-2 : 1;
         reader_layout(cols > 4 ? cols-4 : 1);
@@ -3368,11 +3322,6 @@ static void draw(void) {
                 else if (id == SET_SC_XYVIEW) val = sc_xyview_names[sc_xyview];
                 else if (id == SET_FADEIN)    { if (fade_in  > 0) snprintf(vbuf, sizeof vbuf, "%.1fs", fade_in);  else val = "off"; }
                 else if (id == SET_FADEOUT)   { if (fade_out > 0) snprintf(vbuf, sizeof vbuf, "%.1fs", fade_out); else val = "off"; }
-#ifdef _WIN32
-                else if (id == SET_ISLAND) val = island_removed ? "off" : "on";
-                else if (id == SET_ISLAND_FONT) wide_to_utf8(island_faces[island_face],vbuf,sizeof vbuf);
-                else if (id == SET_ISLAND_SIZE) snprintf(vbuf,sizeof vbuf,"%d px",island_size);
-#endif
                 else if (id == SET_KEYBINDS)  val = "edit";
                 if (id == SET_MUSIC) {               /* a path gets the rest of the line */
                     int room = cols - 19, pl = (int)strlen(lib_dir);
@@ -3523,20 +3472,30 @@ static void draw(void) {
             state, shown_now);
         flush_line(&del, row++, line);
 
-        int active = cue_at(el);
-        const char *lyric = active >= 0 ? cues[active].text : "";
-        double age = active >= 0 && lyric_timed ? el - cues[active].time : 1;
-        int slide = age < .3 ? (int)((.3-age)*20) : 0;
         if (show_lyrics) {
-            char visual[4096], fit[2048];
-            const char *shown = visual_text(lyric, visual, sizeof visual);
-            emit(line, sizeof line, 0, "  " AQUA_B "%*s%s" RESET, slide, "",
-                 fit_text(shown, fit, sizeof fit, cols-3-slide));
-            flush_line(&del, row++, line);
+            int active = cue_at(el);
+            const char *lyric = active >= 0 ? cues[active].text : "";
+            int sung = (int)sung_letters(active, el, dur);
+            int width = cols > 4 ? cols-4 : 1;
+            /* Page long lines as the sung boundary crosses the right edge. */
+            int skip = sung > width ? ((sung-1)/width)*width : 0;
+            const char *start = lyric, *split = lyric, *end = lyric;
+            int pos = 0;
+            while (*end && pos < skip+width) {
+                if (pos == skip) start = end;
+                if (pos == sung) split = end;
+                end++;
+                while (((unsigned char)*end & 0xc0) == 0x80) end++;
+                pos++;
+            }
+            if (sung >= pos) split = end;
+            char prefix[1024], suffix[1024], first[1024], rest[1024];
+            snprintf(prefix,sizeof prefix,"%.*s",(int)(split-start),start);
+            snprintf(suffix,sizeof suffix,"%.*s",(int)(end-split),split);
+            emit(line,sizeof line,0,"  " AQUA_B "%s" RESET WHITE "%s" RESET,
+                 visual_text(prefix,first,sizeof first),visual_text(suffix,rest,sizeof rest));
+            flush_line(&del,row++,line);
         }
-#ifdef _WIN32
-        update_island(lyric_timed ? (*lyric ? lyric : dtitle) : NULL, slide, sung_letters(active,el,dur));
-#endif
         /* progress bar */
         int bar_w = cols - 20;
         if (bar_w < 4) bar_w = 4;
@@ -3550,9 +3509,6 @@ static void draw(void) {
         emit(line, sizeof line, lo, " " GRAY "%5s" RESET, d);
         flush_line(&del, row++, line);
     } else {
-#ifdef _WIN32
-        update_island(NULL, 0, 0);
-#endif
         emit(line, sizeof line, 0, "  " GRAY "Nothing playing" RESET);
         flush_line(&del, row++, line);
         line[0] = '\0';
@@ -3904,11 +3860,6 @@ int main(int argc, char **argv) {
 
     int running = 1;
     while (running && !g_stop && !instance_quit_requested()) {
-#ifdef _WIN32
-        MSG island_msg;
-        while (island && PeekMessageW(&island_msg, island, 0, 0, PM_REMOVE))
-            DispatchMessageW(&island_msg);
-#endif
         media_keys_poll();
         /* reap a naturally-finished track -> advance */
         if (child_finished()) {
@@ -3946,24 +3897,15 @@ int main(int argc, char **argv) {
                 draw();
                 continue;
             }
-#ifdef _WIN32
-            if (!kb_open && !editing && !searching && kb_translate(k)=='i') {
-                island_removed = !(island_removed || island_hidden);
-                island_hidden = 0;
-                save_settings();
-                draw();
-                continue;
-            }
-#endif
             if (cur >= 0 && metadata_lyrics && reader_open) {
-                switch (k) {
+                switch (kb_translate(k)) {
                     case KEY_UP: case 'k': reader_scroll(-1); break;
                     case KEY_DOWN: case 'j': reader_scroll(1); break;
                     case KEY_PGUP: reader_scroll(-reader_page); break;
                     case KEY_PGDN: reader_scroll(reader_page); break;
                     case KEY_HOME: case 'g': reader_top = 0; break;
                     case KEY_END: case 'G': reader_top = reader_count; break;
-                    case 27: case 'l': reader_open = 0; force_full = 1; break;
+                    case 27: case 'L': case 'l': reader_open = 0; force_full = 1; break;
                     case ' ': case 'p': toggle_pause(); break;
                     case 'n': next_track(); break;
                     case 'b': prev_track(); break;
@@ -3976,7 +3918,7 @@ int main(int argc, char **argv) {
                 draw();
                 continue;
             }
-            if (cur >= 0 && metadata_lyrics && k == 'l' && !editing && !searching && !kb_open) {
+            if (cur >= 0 && metadata_lyrics && (k == 'l' || k == 'L') && !editing && !searching && !kb_open) {
                 reader_open = 1;
                 draw();
                 continue;
@@ -4312,11 +4254,6 @@ int main(int argc, char **argv) {
     free(lyric_data);
     free(word_marks);
     free(cues);
-#ifdef _WIN32
-    island_hide();
-    if (island) DestroyWindow(island);
-    if (island_font) DeleteObject(island_font);
-#endif
     free_intern();
 #ifdef _WIN32
     if (tracks) { VirtualFree(tracks, 0, MEM_RELEASE); tracks = NULL; }
