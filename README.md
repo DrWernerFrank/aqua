@@ -261,7 +261,8 @@ by album then track. `Esc` goes back to the list. `/` filters the
 album/folder/artist/playlist list while browsing, tracks otherwise.
 
 **The list you start a song from is the queue**: next/prev stay within that
-album, artist or playlist, also while you look around in other tabs.
+album, artist or playlist, also while you look around in other tabs. A song you
+found with a search is the exception, see [Search](#search).
 
 ### Playlists
 
@@ -373,7 +374,13 @@ filter active, `Esc` in normal mode clears it too.
 
 **Searching the list you are playing from narrows the queue too:** while the
 filter is active, next/prev (and auto-advance and shuffle) move only through the
-matching tracks. Clear it and the queue returns to the whole list.
+matching tracks. Clear it, or go to another tab, and the queue returns to the
+whole list.
+
+**After playing a search result, next follows the screen:** once you are out of
+the search, next/prev go on in the list you are looking at - all tracks, or the
+album, folder or playlist you open - and from then on stay with that list.
+`Esc` puts the highlight on the playing song.
 
 ### Fades
 

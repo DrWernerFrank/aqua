@@ -769,6 +769,8 @@ static double restart_at = 0;    /* debounced volume restart, 0 = none */
 static int *queue = NULL;
 static int nqueue = 0;
 static int q_last = -1;      /* the last track played from the queue itself */
+static int q_loose = 0;      /* 1 = the song was picked from a search, which isn't a list to stay in:
+                              * the queue goes along with the list on the screen (rebuild_view) */
 #define MAX_UPNEXT 256
 static int upnext[MAX_UPNEXT];   /* "play this next": played before the queue goes on */
 static int nupnext = 0;
@@ -2487,20 +2489,22 @@ static void build_queue(void) {
 }
 
 /* rebuild the visible track list. While nothing plays it is also the queue;
- * after that the queue only follows searches in the list it came from. */
+ * after that the queue only follows searches in the list it came from. A song
+ * found with a search came from no list, so then the queue is whichever list is
+ * on the screen, until next/prev play something from it (play_queued). */
 static void rebuild_view(void) {
     lists_reserve();
     view_src.tab = in_album ? tab : TAB_TRACKS;
     view_src.in = in_album;
     snprintf(view_src.key, sizeof view_src.key, "%s", in_album && cur_album ? cur_album : "");
-    memcpy(view_src.query, query, sizeof query);
+    strcpy(view_src.query, on_album_list() ? "" : query);   /* there it filters names, not songs */
     nview = collect(&view_src, view);
     if (sel >= nview) sel = nview ? nview - 1 : 0;
     if (sel < 0) sel = 0;
 
     int same = queue_src.tab == view_src.tab && queue_src.in == view_src.in && !strcmp(queue_src.key, view_src.key);
-    if (cur >= 0 && !same) return;
-    if (same && shuffle && nqueue && !strcmp(queue_src.query, query)) return;   /* don't deal again */
+    if (cur >= 0 && !same && !(q_loose && on_track_list() && nview)) return;
+    if (same && shuffle && nqueue && !strcmp(queue_src.query, view_src.query)) return;   /* don't deal again */
     queue_src = view_src;
     build_queue();
 }
@@ -2543,7 +2547,14 @@ static void apply_query(void) {
     else                 rebuild_view();
 }
 
-static void clear_query(void) { qlen = 0; query[0] = '\0'; }
+/* Every way out of a search comes through here, and it is over for the queue
+ * too: otherwise next/prev would go on through results nobody sees any more. */
+static void clear_query(void) {
+    qlen = 0; query[0] = '\0';
+    if (!queue_src.query[0]) return;
+    queue_src.query[0] = '\0';
+    build_queue();
+}
 
 static int select_in_view(int track);
 
@@ -2609,6 +2620,14 @@ static int select_in_view(int track) {
     return 0;
 }
 
+/* esc: from the search back to the whole list, at the playing song if it is there */
+static void leave_search(void) {
+    int track = sel < nview ? view[sel] : -1;
+    searching = 0; clear_query();
+    rebuild_view();
+    if (cur < 0 || !select_in_view(cur)) select_in_view(track);
+}
+
 /* The library, tags or playlists changed: redo the lists, keeping the
  * highlight on the same entry. `members` = tracks came or went, not just tags. */
 static void refresh_lists(int members) {
@@ -2634,6 +2653,7 @@ static void play_selected(void) {
     double from = cur < 0 && last_pos > 0 && path_eq(tracks[track].path, last_path) ? last_pos : 0;
     last_pos = 0;                                         /* resuming is offered once */
     q_last = track;
+    q_loose = query[0] != '\0';
     queue_src = view_src;
     build_queue();
     play_track(track, from);
@@ -2644,6 +2664,17 @@ static void play_and_follow(int track) {
     int follow = cur < 0 || (sel < nview && view[sel] == cur);
     play_track(track, 0);
     if (follow) select_in_view(track);
+}
+
+/* next/prev: play the song at `pos` in the queue. If that is the list on the
+ * screen, the queue stays with it from now on, as if the song was picked there. */
+static void play_queued(int pos) {
+    q_last = queue[pos];
+    if (q_loose && on_track_list() && nview && !query[0]) {
+        q_loose = 0;
+        if (!sel) select_in_view(q_last);                 /* just opened: show what plays */
+    }
+    play_and_follow(q_last);
 }
 
 static void next_track(void) {
@@ -2659,8 +2690,7 @@ static void next_track(void) {
         if (repeat == REP_OFF) { stop_child(); cur = -1; q_last = -1; reader_open = 0; return; }
         pos = 0;
     }
-    q_last = queue[pos];
-    play_and_follow(q_last);
+    play_queued(pos);
 }
 
 static void prev_track(void) {
@@ -2669,8 +2699,7 @@ static void prev_track(void) {
     int pos = queue_pos(q_last);
     if (cur < 0 || cur == q_last || pos < 0)              /* else: back from an "up next" song */
         pos = pos > 0 ? pos - 1 : (repeat != REP_OFF ? nqueue - 1 : 0);
-    q_last = queue[pos];
-    play_and_follow(q_last);
+    play_queued(pos);
 }
 
 /* "play this next": pressing it again takes the song back out */
@@ -4782,7 +4811,10 @@ static void search_key(int k) {
             if (!alist) play_selected();
             else if (nalview > 0) open_album(alview[alsel]);
             break;
-        case 27: searching = 0; clear_query(); apply_query(); break;
+        case 27:
+            if (!alist) { leave_search(); break; }
+            searching = 0; clear_query(); rebuild_albums_view();
+            break;
         case 3: quit_aqua(); break;
         default: if (text_edit(query, sizeof query, &qlen, k, 0)) apply_query();
     }
@@ -4820,7 +4852,7 @@ static void track_list_key(int k) {
         case KEY_LEFT: seek(-seek_step); return;
         case '/': searching = 1; return;
         case 27:                                     /* esc: clear filter, else leave album */
-            if (query[0]) { clear_query(); rebuild_view(); }
+            if (query[0]) leave_search();
             else if (in_album) back_to_albums();
             return;
         case 'o':

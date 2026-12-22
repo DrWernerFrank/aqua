@@ -1,6 +1,7 @@
 /* Tests for the library: music folders, playlists, dropped files and the play
  * queue. Built on Linux and on Windows; everything happens in a temporary
- * folder, and no audio or ffprobe is involved. */
+ * folder, and no audio or ffprobe is involved: silent stand-ins take their
+ * place where a test plays something. */
 #define main aqua_main
 #include "../aqua.c"
 #undef main
@@ -69,6 +70,7 @@ static void restart(const char *arg) {
     while (nfolders) free(folders[--nfolders].path);
     ntracks = nview = nqueue = nupnext = 0;
     cur = q_last = -1; sel = 0; tab = TAB_TRACKS; in_album = 0;
+    searching = q_loose = 0; clear_query();
     folders_override = 0; music_from[0] = launch_arg[0] = '\0';
     path_index(0);
     memset(&queue_src, 0, sizeof queue_src);
@@ -258,6 +260,138 @@ static void test_queue(void) {
     cur = q_last = -1;
 }
 
+/* ---- playing from a search, with the real keys ---- */
+
+/* programs called ffplay and ffprobe that do nothing, first on PATH */
+static void stand_ins(void) {
+#ifdef _WIN32
+    static WCHAR self[PATH_MAX], to[PATH_MAX], path[32768];
+    GetModuleFileNameW(NULL, self, PATH_MAX);            /* this program: see main() */
+    utf8_to_wide(in_root("ffplay.exe"), to, PATH_MAX);
+    CHECK(CopyFileW(self, to, FALSE));
+    utf8_to_wide(in_root("ffprobe.exe"), to, PATH_MAX);
+    CHECK(CopyFileW(self, to, FALSE));
+    int n = utf8_to_wide(root, path, PATH_MAX) ? (int)wcslen(path) : 0;
+    path[n++] = L';';
+    GetEnvironmentVariableW(L"PATH", path + n, (DWORD)(32768 - n));
+    SetEnvironmentVariableW(L"PATH", path);
+#else
+    static char path[32768];
+    put("ffplay", "#!/bin/sh\n"); put("ffprobe", "#!/bin/sh\n");
+    CHECK(!chmod(in_root("ffplay"), 0755) && !chmod(in_root("ffprobe"), 0755));
+    snprintf(path, sizeof path, "%s:%s", root, getenv("PATH") ? getenv("PATH") : "");
+    setenv("PATH", path, 1);
+#endif
+}
+
+#define ESC "\x1b"
+static void keys(const char *s) { for (; *s; s++) handle_key((unsigned char)*s); }
+
+static void open_in(char tab_key, const char *name) {
+    handle_key(tab_key);
+    select_album(name);
+    handle_key('\r');
+    CHECK(in_album && !strcasecmp(cur_album, name));
+}
+
+/* the playing song, without the extension */
+static const char *playing(void) {
+    static char name[1024];
+    if (cur < 0) return "(nothing)";
+    snprintf(name, sizeof name, "%s", base_name(tracks[cur].path));
+    *strrchr(name, '.') = '\0';
+    return name;
+}
+static int highlighted(void) { return sel < nview && view[sel] == cur; }
+
+/* "2" finds jazz 2 and rock 2; jazz 2 is played */
+static void play_found(void) {
+    restart(in_root("mix"));
+    keys("/2\r");
+    CHECK(nview == 2);
+    CHECK_STR(playing(), "jazz 2");
+}
+
+static void test_search_queue(void) {
+    make_dir(in_root("mix")); make_dir(in_root("mix/jazz")); make_dir(in_root("mix/rock"));
+    put("mix/jazz/jazz 1.mp3", "x"); put("mix/jazz/jazz 2.mp3", "x"); put("mix/jazz/jazz 3.mp3", "x");
+    put("mix/rock/rock 1.mp3", "x"); put("mix/rock/rock 2.mp3", "x"); put("mix/rock/rock 3.mp3", "x");
+    stand_ins();
+    guide_open = 0;
+
+    /* while the filter is on, its results are the list */
+    play_found();
+    keys("n"); CHECK_STR(playing(), "rock 2");
+
+    /* esc: the whole list, with the highlight on the song and going along */
+    play_found();
+    keys(ESC); CHECK(nview > 2 && highlighted());
+    keys("n"); CHECK_STR(playing(), "jazz 3"); CHECK(highlighted());
+    keys("b"); CHECK_STR(playing(), "jazz 2"); CHECK(highlighted());
+
+    /* any other way out does the same */
+    play_found();
+    keys("\tn"); CHECK_STR(playing(), "jazz 3");
+    play_found();
+    keys("6n"); CHECK_STR(playing(), "jazz 3");
+    play_found();
+    keys("\t1"); CHECK(highlighted());
+    keys("n"); CHECK_STR(playing(), "jazz 3");
+
+    /* a list opened after the search is what plays next, and then stays the queue */
+    for (int esc = 0; esc < 2; esc++) {
+        play_found();
+        if (esc) keys(ESC);
+        open_in('3', "rock");
+        keys("n"); CHECK_STR(playing(), "rock 1"); CHECK(highlighted());
+        open_in('3', "jazz");
+        keys("n"); CHECK_STR(playing(), "rock 2");
+    }
+    play_found();                                     /* also after a song from no list on the screen */
+    keys("\tn");
+    open_in('3', "rock");
+    keys("n"); CHECK_STR(playing(), "rock 1");
+
+    /* an empty list has nothing to go on with */
+    play_found();
+    pl_get("Empty");
+    open_in('5', "Empty");
+    CHECK(nview == 0);
+    keys("n"); CHECK_STR(playing(), "jazz 3");
+
+    /* a search inside a list goes back to that list */
+    restart(in_root("mix"));
+    open_in('3', "rock");
+    keys("/1\r\tn"); CHECK_STR(playing(), "rock 2");
+
+    /* shuffled: every song of the opened list, and no search results from elsewhere */
+    play_found();
+    shuffle = 1;
+    build_queue();
+    open_in('3', "rock");
+    int seen = 0;
+    for (int i = 0; i < 3; i++) { keys("n"); CHECK(!strncmp(playing(), "rock ", 5)); seen |= 1 << (playing()[5] - '1'); }
+    CHECK(seen == 7);
+    shuffle = 0;
+
+    /* a song picked from a list keeps that list, whatever is searched or opened */
+    restart(in_root("mix"));
+    keys("\r"); CHECK_STR(playing(), "jazz 1");
+    open_in('3', "rock");
+    keys("n"); CHECK_STR(playing(), "jazz 2");
+    keys("1/zzz\r"); CHECK(nview == 0);
+    keys("\tn"); CHECK_STR(playing(), "jazz 3");       /* found nothing: the music goes on */
+    int all = nqueue;
+    keys("3/rock");                                   /* filters the folders, not the queue */
+    refresh_lists(0);
+    CHECK(nqueue == all && nalview == 1);
+    keys(ESC);
+
+    stop_child();
+    probe_cancel(&lyric_probe);
+    cur = q_last = -1;
+}
+
 static void test_cache(void) {
     restart(in_root("main"));
     int a = track("main/b.mp3");
@@ -293,12 +427,15 @@ static void test_text(void) {
     CHECK(text_edit(buf, sizeof buf, &n, 127, 0) && n == 7);                /* one letter, two bytes */
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) return 0;                           /* started as ffplay or ffprobe: see stand_ins() */
     setup();
     test_folders();
     test_drops();
     test_playlists();
     test_queue();
+    test_search_queue();
     test_cache();
     test_text();
 #ifdef _WIN32
