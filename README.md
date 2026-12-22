@@ -20,16 +20,22 @@ Windows, — it shells out to **ffplay** for audio and uses
 
 - Recursively scans a folder for audio (`mp3 flac ogg wav m4a aac opus wma ...`)
 - **Reads tags** (title, artist, album, track number)
-- **Tracks / Albums / Folders / Artists tabs** (`Tab` to cycle): a flat track
-  list, an Albums browser (open an album to see its tracks in track-number
-  order), a Folders browser (your library as it sits on disk, tracks in
-  filename order), and an Artists browser (open an artist to see their tracks
-  by album then track). Untagged files fall back to their containing folder
-  name as the album
+- **Drag and drop** songs, folders or `.m3u8` playlists onto the window: they
+  are added and remembered. Files stay where they are
+- **Any number of music folders**, added and removed while the music plays
+- **Playlists**, kept as ordinary `.m3u8` files, plus **Favorites** (`f`) and
+  "play this next" (`Shift-N`)
+- **Tracks / Albums / Folders / Artists / Playlists tabs** (`Tab` to cycle): a
+  flat track list (sorted by title, artist, newest file or length), an Albums
+  browser (open an album to see its tracks in track-number order), a Folders
+  browser (your library as it sits on disk, tracks in filename order), an
+  Artists browser (an artist's tracks by album then track), and your playlists.
+  Untagged files fall back to their containing folder name as the album
+- **Picks up where you left off**: the song and position are remembered
 - **Oscilloscope tab** *(experimental — off until you switch it on in
   Settings)* — the playing track drawn live in braille dots: waveform, stereo
   (left over right) or X-Y, with trigger and auto gain
-- **Settings tab** — the music folder, accent, background and text colors by color code
+- **Settings tab** — the music folders, accent, background and text colors by color code
   (`#rrggbb` hex or a `0`-`255` palette index, previewed live as you type),
   seek and volume step sizes, the tab to start on, and the oscilloscope's
   options; all remembered between
@@ -172,7 +178,7 @@ other (over a shared drive).
 
 On first launch, aqua shows a guide; reopen it from **Settings > Guide**.
 Press `l` while a song plays to show or hide its lyrics (or close the lyrics
-reader). Change this shortcut under **Settings > Custom keybinds**.
+reader); the hint at the bottom appears only when the song has some. Change this shortcut under **Settings > Custom keybinds**.
 Timed LRC files and timestamped embedded lyrics follow playback and highlight
 the current line. Lyrics without timestamps remain manually scrollable.
 Select a song and press `i` to enter the path to an LRC file; aqua copies it alongside
@@ -183,13 +189,33 @@ before importing another. Press `Delete` on a selected song and confirm with
 ```sh
 aqua                 # play the current directory
 aqua ~/Music         # play a specific folder (recurses into subfolders)
+aqua ~/Music /mnt/x  # several folders, for this run
+aqua song.mp3        # add a song to the library and play it
 ```
 
-You can also pick the folder from inside aqua: **Settings → Music folder**
-(see below). A saved folder is used whenever aqua starts without a folder
+### Adding music
+
+Drag files from your file manager onto the terminal window:
+
+- **songs** are added to the library. While a playlist is open they are added to
+  that playlist as well
+- a **folder** becomes one of your music folders
+- an **`.m3u` / `.m3u8`** file is imported as a playlist
+- an **`.lrc`** file becomes the lyrics of the selected song
+
+Nothing is copied or moved: aqua remembers where the files are. Dropped songs
+are listed in `added.m3u8` next to the settings file; `x` on one in the Tracks
+tab takes it out of the library again. Pasting a path does the same as dropping
+it. (On Windows, a terminal running as administrator doesn't accept drops from
+Explorer.)
+
+**Settings → Music folders** lists the folders aqua plays, with the number of
+songs in each: `a` adds one, `x` removes the selected one from the library. The
+music keeps playing. The list is used whenever aqua starts without a folder
 argument, or with the same argument it had when you saved it — so a Start Menu
 shortcut or shell alias that always passes one folder keeps your choice. A
-*different* folder on the command line still wins for that run.
+*different* folder on the command line still wins for that run. `Shift-R`
+rescans the folders for new and deleted files.
 
 ### Controls
 
@@ -203,12 +229,21 @@ shortcut or shell alias that always passes one folder keeps your choice. A
 | `-` / `+`      | volume down / up        |
 | `/`            | search / filter         |
 | `Tab` / `Shift-Tab` | next / previous tab  |
-| `1`-`5`        | jump straight to a tab (`1`-`6` with the Scope tab on) |
+| `1`-`6`        | jump straight to a tab (`1`-`7` with the Scope tab on) |
 | `s`            | toggle shuffle          |
 | `r`            | repeat: off / all / one |
 | `g` / `G`, `Home` / `End` | jump to top / bottom |
 | `PgUp` / `PgDn`| move a page            |
-| `Delete` | move selected audio to Trash after confirmation (also clickable on Windows) |
+| `a` / `Shift-A` | add the song / the whole list to a playlist (on an album, folder or artist: all of it) |
+| `f`            | favorite, or not any more |
+| `Shift-N`      | play this next (again: don't) |
+| `o`            | Tracks tab: sort by title / artist / newest file / length |
+| `.`            | go to the playing song |
+| `l` / `i`      | show lyrics / import an LRC file |
+| `x`            | take a song out of the open playlist, or a dropped song out of the library |
+| `Shift-R`      | rescan the music folders |
+| `?`            | guide |
+| `Delete`       | move the selected file to Trash after confirmation (in a playlist: same as `x`) |
 | `q` / `Ctrl-C` | quit                    |
 
 Every action in the table can also be reached with a key of your choosing, on
@@ -217,14 +252,28 @@ both platforms: see **Settings → Custom keybinds** below.
 ### Tabs
 
 `Tab` cycles between **Tracks** (a flat list of every track), **Albums**,
-**Folders**, **Artists**, and **Settings** (`Shift-Tab` goes back, `1`-`5` jump
+**Folders**, **Artists**, **Playlists**, and **Settings** (`Shift-Tab` goes back, `1`-`6` jump
 directly). Turning on the experimental oscilloscope adds a **Scope** tab just
-before Settings (the number keys then run `1`-`6`). In the Albums/Folders/Artists tabs, `↑↓` move between entries and
+before Settings (the number keys then run `1`-`7`). In the Albums/Folders/Artists tabs, `↑↓` move between entries and
 `Enter` (or `→`) opens one — an album shows its tracks in track-number order, a
 folder shows its files in filename order, an artist shows their tracks grouped
-by album then track. `Esc` goes back to the list. Opening an entry makes that
-selection the queue, so next/prev stay within it. `/` filters the
-album/folder/artist list while browsing, tracks otherwise.
+by album then track. `Esc` goes back to the list. `/` filters the
+album/folder/artist/playlist list while browsing, tracks otherwise.
+
+**The list you start a song from is the queue**: next/prev stay within that
+album, artist or playlist, also while you look around in other tabs.
+
+### Playlists
+
+Press `a` on any song and pick a playlist, or **+ New playlist**. In the
+Playlists tab, `c` creates one, `e` renames, `x` deletes (the songs are kept)
+and `Enter` opens it. Inside, `Shift-J` / `Shift-K` move the selected song and
+`x` takes it out.
+
+Playlists are `.m3u8` files in `~/.config/aqua/playlists` on Linux and
+`%LOCALAPPDATA%\aqua\playlists` on Windows, so other players can open them and
+files put there show up in aqua. A song whose file is missing (say, on a drive
+that isn't connected) keeps its place and is marked `gone`.
 
 ### Scope (experimental)
 
@@ -268,13 +317,13 @@ The last tab. `↑↓` pick a row, `Enter` changes it, `←`/`→` step option r
 
 | Setting | What it does |
 |---------|--------------|
-| **Music folder** | the folder aqua plays. `Enter`, then type or paste a path and press `Enter`: aqua checks it is a folder with audio in it, saves it and restarts on it (a bad path changes nothing). Empty or `default` goes back to the folder aqua was started on |
+| **Music folders** | the folders aqua plays; `Enter` opens the list (see [Adding music](#adding-music)) |
 | **Accent color** | highlight color (selection, progress bar, logo); default `44` |
 | **Background color** | fills the whole UI; `default` keeps your terminal's own background |
 | **Text color** | titles and other primary text; default `252` |
 | **Seek step** | how far `←`/`→` jump: 5 / 10 / 15 / 30 / 60 seconds |
 | **Volume step** | how much `-`/`+` change: 1 / 2 / 5 / 10 % |
-| **Start on tab** | the tab aqua opens on: Tracks, Albums, Folders or Artists |
+| **Start on tab** | the tab aqua opens on: Tracks, Albums, Folders, Artists or Playlists |
 | **Experimental: oscilloscope** | `off` by default; `on` adds the Scope tab and the Scope rows below |
 | **Scope mode** | Wave / Stereo / X-Y (also `m` in the Scope tab) |
 | **Scope time span** | how much time fits across the screen (in X-Y: how long a stretch is drawn, never less than two frames): 10 / 20 / 50 / 100 / 200 ms |
@@ -290,7 +339,7 @@ The last tab. `↑↓` pick a row, `Enter` changes it, `←`/`→` step option r
 | **Fade in** | `off`, or a length in seconds: the track comes up from silence when it starts (not after a seek). `Enter` then types a value (`0` = off, up to `60`; an empty field keeps the current one), `←`/`→` step through the presets 0/1/2/3/5/8/10/15/20/30 |
 | **Fade out** | `off`, or a length in seconds: the track goes down to silence over its last seconds, including after a seek |
 | **Custom keybinds** | `Enter` opens the keybind editor |
-| **Reset all settings** | back to the defaults above (the music folder is kept) |
+| **Reset all settings** | back to the defaults above (the music folders are kept) |
 
 Colors are typed as a code:
 
@@ -322,9 +371,9 @@ in the track name). While searching: `↑`/`↓` move through results, `Enter`
 plays the highlighted match and keeps the filter, `Esc` clears it. With a
 filter active, `Esc` in normal mode clears it too.
 
-**The filtered list becomes the play queue:** while a filter is active,
-next/prev (and auto-advance and shuffle) move only through the matching
-tracks. Clear the filter and the queue returns to the full library.
+**Searching the list you are playing from narrows the queue too:** while the
+filter is active, next/prev (and auto-advance and shuffle) move only through the
+matching tracks. Clear it and the queue returns to the whole list.
 
 ### Fades
 
@@ -353,7 +402,7 @@ interrupts what is playing.
   exit path: ffplay is stopped, the metadata cache is written, and the
   terminal is restored — no raw-terminal leftovers, no orphaned audio.
 - Metadata (duration + title/artist/album/track) is read with `ffprobe`
-  lazily inside the main loop (the UI is responsive immediately) and cached
+  in the background, a few files at a time, and cached
   (`~/.cache/aqua/library.tsv` on Linux, `%LOCALAPPDATA%\aqua\library.tsv`
   on Windows), keyed by absolute path + modification time. ffprobe is
   executed directly with the path as a single argument — no shell sits in
@@ -361,8 +410,9 @@ interrupts what is playing.
   text fields are escaped in the cache, so newlines or tabs in names can't
   corrupt it. Files ffprobe can't read are cached with duration `-1` and
   skipped on later runs too; if ffprobe itself is missing, nothing bogus is
-  cached and the library is probed once ffmpeg is installed. Delete the
-  cache file to force a rescan.
+  cached and the library is probed once ffmpeg is installed. Entries for
+  files that were deleted from a music folder are dropped. Delete the
+  cache file to have all tags read again.
 - The list is grouped by album (or folder when untagged) and sorted by track
   number within each group; on the very first run the grouping settles as
   tags load, then stays instant.

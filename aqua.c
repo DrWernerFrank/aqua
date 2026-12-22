@@ -33,6 +33,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <shlobj.h>
+#include <shellapi.h>     /* CommandLineToArgvW */
 #include <tlhelp32.h>     /* Toolhelp: suspend/resume a child's threads */
 #include <mmdeviceapi.h>  /* Core Audio: per-process volume without a restart */
 #include <audiopolicy.h>
@@ -80,9 +81,16 @@
 #define PLAT_SCOPE_MS 8
 #endif
 
+/* Paths are UTF-8 here. MinGW's PATH_MAX is 260, which is Windows' limit in
+ * characters: a Persian or Japanese name takes 2-3 bytes per character, so a
+ * buffer that size silently dropped songs with long names. */
+#ifdef _WIN32
+#undef PATH_MAX
+#endif
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+#define SCAN_DEPTH 6            /* how many levels of subfolders are searched */
 
 /* ---- palette ---- */
 #define AQUA   "\033[38;5;44m"
@@ -98,6 +106,8 @@ enum {
     KEY_UP = 1000, KEY_DOWN, KEY_RIGHT, KEY_LEFT,   /* arrows */
     KEY_HOME, KEY_END, KEY_PGUP, KEY_PGDN,
     KEY_DELETE, KEY_BTAB,                                      /* Shift-Tab */
+    KEY_TEXT,                                      /* a non-ASCII letter, in key_utf8 */
+    KEY_PASTE,                                     /* pasted or dropped text, in paste_buf */
     KEY_IGNORE = -2                                /* consumed, no action */
 };
 
@@ -117,14 +127,27 @@ typedef struct {
     char *album;    /* interned */
     char *group;    /* album if tagged, else folder; used for grouping/sort */
     int   trackno;  /* track number, 0 if unknown */
-    int   probed;   /* 1 once ffprobe answered (even "no duration"), or cache hit */
+    short probed;   /* 1 once ffprobe answered (even "no duration"), or cache hit */
+    short flags;    /* TF_* */
 } Track;
+
+/* Where a track came from. The library is TF_FOLDER | TF_ADDED; a track with
+ * neither is only known because a playlist names it. */
+enum { TF_FOLDER = 1,           /* found in one of the music folders */
+       TF_ADDED  = 2,           /* dropped onto the player */
+       TF_FAV    = 4,           /* in the Favorites playlist */
+       TF_GONE   = 8,           /* the file is not there (deleted, drive unplugged) */
+       TF_SEEN   = 16,          /* scratch bit for library_scan() */
+       TF_LIB    = TF_FOLDER | TF_ADDED };
 
 static Track *tracks = NULL;
 static int ntracks = 0, capacity = 0;
 
 static int sel = 0;          /* highlighted row (index into view[]) */
 static int cur = -1;         /* currently loaded track, -1 = none */
+static int running = 1;      /* cleared to leave the main loop */
+
+static int in_library(const Track *t) { return (t->flags & TF_LIB) && !(t->flags & TF_GONE); }
 
 /* search/filter: view[] holds the track indices matching `query` */
 static int *view = NULL;
@@ -133,13 +156,13 @@ static char query[128] = "";
 static int qlen = 0;
 static int searching = 0;    /* 1 while typing a query */
 
-/* tabs: a flat Tracks list, Albums / Folders / Artists browsers, the
- * oscilloscope, Settings */
-enum { TAB_TRACKS, TAB_ALBUMS, TAB_FOLDERS, TAB_ARTISTS, TAB_SCOPE, TAB_SETTINGS, TAB_COUNT };
+/* tabs: a flat Tracks list, Albums / Folders / Artists / Playlists browsers,
+ * the oscilloscope, Settings */
+enum { TAB_TRACKS, TAB_ALBUMS, TAB_FOLDERS, TAB_ARTISTS, TAB_PLAYLISTS, TAB_SCOPE, TAB_SETTINGS, TAB_COUNT };
+#define START_TABS 5                 /* the tabs "Start on tab" can choose: the ones before Scope */
 static int tab = TAB_TRACKS;
 static int in_album = 0;             /* 1 = drilled into an album's tracks */
 static char *cur_album = NULL;      /* the album currently opened (owned string) */
-static int view_sort = 0;            /* 0 = by title, 1 = by track number */
 
 /* album list (distinct groups), and its filtered view for search */
 static char **albums = NULL;         /* points into tracks[].group (not owned) */
@@ -149,21 +172,41 @@ static int  *alview = NULL;          /* album indices matching the query */
 static int   nalview = 0;
 static int   alsel = 0;              /* selection in the album list */
 
-/* are we browsing a group list (albums/folders/artists) vs a track list? */
+/* are we browsing a group list (albums/folders/artists/playlists) vs a track list? */
 static int on_album_list(void) {
-    return (tab == TAB_ALBUMS || tab == TAB_FOLDERS || tab == TAB_ARTISTS) && !in_album;
+    return tab >= TAB_ALBUMS && tab <= TAB_PLAYLISTS && !in_album;
 }
 
-/* the string a track is grouped by in the current browse tab */
-static const char *browse_key(const Track *t) {
-    if (tab == TAB_FOLDERS) return t->folder;   /* parent directory name */
-    if (tab == TAB_ARTISTS) return (t->artist && *t->artist) ? t->artist : "(unknown)";
+/* a list of tracks is showing (Tracks, or an opened album/folder/artist/playlist) */
+static int on_track_list(void) { return tab <= TAB_PLAYLISTS && !on_album_list(); }
+
+/* the string a track is grouped by in browse tab `bt` */
+static const char *browse_key(const Track *t, int bt) {
+    if (bt == TAB_FOLDERS) return t->folder;   /* parent directory name */
+    if (bt == TAB_ARTISTS) return (t->artist && *t->artist) ? t->artist : "(unknown)";
     return t->group;   /* albums (album tag, else folder) */
 }
 
 /* label for the active browse tab */
 static const char *browse_label(void) {
-    return tab == TAB_ARTISTS ? "Artists" : tab == TAB_FOLDERS ? "Folders" : "Albums";
+    return tab == TAB_ARTISTS ? "Artists" : tab == TAB_FOLDERS ? "Folders"
+         : tab == TAB_PLAYLISTS ? "Playlists" : "Albums";
+}
+
+/* the Tracks tab can be put in a different order with `o` */
+static const char *const sort_names[] = { "title", "artist", "newest file", "length" };
+static int track_sort = 0;
+
+/* a short message on the line under the tabs; it goes away by itself */
+static char notice_text[512] = "";
+static double notice_until = 0;
+static double now_sec(void);
+static void notice(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(notice_text, sizeof notice_text, fmt, ap);
+    va_end(ap);
+    notice_until = now_sec() + 5;
 }
 
 /* ---- settings ----
@@ -182,7 +225,7 @@ enum { SET_ACCENT, SET_BG, SET_TEXT,          /* colour rows: index col[] */
        SET_GUIDE, SET_RESET, SET_COUNT };
 static const char *const set_names[SET_COUNT] = {
     "Accent color", "Background color", "Text color",
-    "Seek step", "Volume step", "Start on tab", "Music folder",
+    "Seek step", "Volume step", "Start on tab", "Music folders",
     "Experimental: oscilloscope",
     "Scope mode", "Scope time span", "Scope gain", "Scope trigger",
     "Scope style", "Scope frame rate", "Scope sync delay",
@@ -219,7 +262,6 @@ static int  setsel = 0;                  /* selection in the Settings tab: an in
 static int guide_open = 0, lyrics_visible = 0, import_open = 0;
 static int import_target = -1, import_len = 0;
 static char import_path[PATH_MAX] = "";
-static const char *import_msg = "";
 
 /* ---- custom keybinds ----
  * Every action keeps one key. The defaults are the keys aqua has always
@@ -229,17 +271,20 @@ static const char *import_msg = "";
 enum {
     KB_PLAY, KB_NEXT, KB_PREV, KB_SEEKF, KB_SEEKB,
     KB_UP, KB_DOWN, KB_SHUFFLE, KB_REPEAT, KB_SEARCH, KB_QUIT,
-    KB_VOLUP, KB_VOLDN, KB_LYRICS, KB_IMPORT, KB_COUNT
+    KB_VOLUP, KB_VOLDN, KB_LYRICS, KB_IMPORT,
+    KB_ADDTO, KB_FAV, KB_PLAYNEXT, KB_COUNT        /* new actions go last: the settings file stores the number */
 };
 static const char *const kb_names[KB_COUNT] = {
     "Play / pause", "Next track", "Previous track",
     "Seek forward", "Seek back", "Move up", "Move down",
     "Shuffle", "Repeat", "Search", "Quit",
-    "Volume up", "Volume down", "Show lyrics", "Import lyrics"
+    "Volume up", "Volume down", "Show lyrics", "Import lyrics",
+    "Add to playlist", "Favorite", "Play this next"
 };
 static const int kb_def[KB_COUNT] = {
     ' ', 'n', 'b', KEY_RIGHT, KEY_LEFT,
-    KEY_UP, KEY_DOWN, 's', 'r', '/', 'q', '+', '-', 'l', 'i'
+    KEY_UP, KEY_DOWN, 's', 'r', '/', 'q', '+', '-', 'l', 'i',
+    'a', 'f', 'N'
 };
 static int kb_key[KB_COUNT];
 static int kb_open = 0;                  /* 1 = the keybind editor is showing */
@@ -315,21 +360,45 @@ static int  scope_on = 0;
 static int  set_vis[SET_COUNT];          /* the setting rows currently listed, in order */
 static int  nset = 0;
 
-/* ---- music folder ----
- * aqua plays the folder it is started on. Settings > Music folder replaces
- * that with a saved one: it is used whenever aqua starts with no folder
- * argument, or with the same argument it had when the folder was saved (a
+/* ---- music folders ----
+ * aqua plays the folder it is started on. Settings > Music folders adds more
+ * and saves the list: it is used whenever aqua starts with no folder
+ * argument, or with the same argument it had when the list was saved (a
  * Start Menu shortcut or alias always passes the same one - the choice has
- * to survive that). A different folder on the command line still wins.
- * Changing it restarts aqua on the new folder (see the end of main()). */
-static char music_dir[PATH_MAX]  = "";   /* the saved folder; "" = none */
-static char music_from[PATH_MAX] = "";   /* the launch argument when it was saved */
+ * to survive that). A different folder on the command line still wins for
+ * that run; the saved list is kept, just not loaded. */
+#define MAX_FOLDERS 64
+typedef struct {
+    char *path;                          /* absolute, no trailing separator */
+    int saved;                           /* listed in the settings file */
+    int loaded;                          /* part of this run's library */
+    int missing;                         /* not there at the last scan */
+    int count;                           /* songs found at the last scan */
+} MusicFolder;
+static MusicFolder folders[MAX_FOLDERS];
+static int  nfolders = 0;
+static int  folders_override = 0;        /* a different folder was given on the command line */
+static char music_from[PATH_MAX] = "";   /* the launch argument when the list was saved */
 static char launch_arg[PATH_MAX] = "";   /* this run's folder argument; "" = none */
-static char lib_dir[PATH_MAX]    = ".";  /* the folder this run is playing */
-static char pbuf[1024] = "";             /* the path being typed */
+static int  mf_open = 0;                 /* 1 = the Music folders page is showing */
+static int  mfsel = 0;                   /* selection there (nfolders = "Add a folder") */
+static char pbuf[PATH_MAX] = "";         /* the path being typed */
 static int  plen = 0;
-static int  relaunch = 0;                /* leave the main loop and start over */
-static const char *startup_note = "";    /* why the saved folder was not used */
+
+/* resuming: the song and position aqua was closed on */
+static char last_path[PATH_MAX] = "";
+static double last_pos = 0;
+
+static MusicFolder *folder_put(const char *path) {
+    if (nfolders == MAX_FOLDERS) return NULL;
+    MusicFolder *f = &folders[nfolders];
+    memset(f, 0, sizeof *f);
+    f->path = malloc(strlen(path) + 1);
+    if (!f->path) { perror("malloc"); exit(1); }
+    strcpy(f->path, path);
+    nfolders++;
+    return f;
+}
 
 static void settings_rows(void) {
     nset = 0;
@@ -457,12 +526,16 @@ static int cycle_opt(const int *opts, int n, int v, int dir) {
 }
 
 static const char *tab_name(int t) {
-    static const char *const names[] = { "Tracks", "Albums", "Folders", "Artists" };
-    return (t >= 0 && t < 4) ? names[t] : names[0];
+    static const char *const names[START_TABS] = { "Tracks", "Albums", "Folders", "Artists", "Playlists" };
+    return (t >= 0 && t < START_TABS) ? names[t] : names[0];
 }
 
+static FILE *u8_fopen(const char *path, const char *mode);
+static FILE *save_begin(const char *path);
+static int save_commit(FILE *f, const char *path);
+
 static void load_settings(void) {
-    FILE *f = fopen(settings_file, "r");
+    FILE *f = u8_fopen(settings_file, "r");
     if (!f) { guide_open = 1; return; }
     char ln[PATH_MAX + 32];              /* long enough for a folder path */
     while (fgets(ln, sizeof ln, f)) {
@@ -477,8 +550,11 @@ static void load_settings(void) {
         else if (!strcmp(ln, "text"))       set_color(&col[SET_TEXT], v);
         else if (!strcmp(ln, "seek"))       seek_step = cycle_opt(seek_opts, 5, n, 0);
         else if (!strcmp(ln, "volstep"))    vol_step  = cycle_opt(vol_opts, 4, n, 0);
-        else if (!strcmp(ln, "start"))      { if (n >= 0 && n < 4) start_tab = n; }
-        else if (!strcmp(ln, "music"))      snprintf(music_dir, sizeof music_dir, "%s", v);
+        else if (!strcmp(ln, "start"))      { if (n >= 0 && n < START_TABS) start_tab = n; }
+        else if (!strcmp(ln, "sort"))       { if (n >= 0 && n < 4) track_sort = n; }
+        else if (!strcmp(ln, "last"))       snprintf(last_path, sizeof last_path, "%s", v);
+        else if (!strcmp(ln, "lastpos"))    last_pos = atof(v) > 0 ? atof(v) : 0;
+        else if (!strcmp(ln, "music"))      { MusicFolder *mf = *v ? folder_put(v) : NULL; if (mf) mf->saved = 1; }   /* one line per folder */
         else if (!strcmp(ln, "musicfrom"))  snprintf(music_from, sizeof music_from, "%s", v);
         else if (!strcmp(ln, "scope"))      scope_on = (n != 0);
         else if (!strcmp(ln, "sccolx"))     set_color(&col[3], v);
@@ -505,7 +581,7 @@ static void load_settings(void) {
 }
 
 static void save_settings(void) {
-    FILE *f = fopen(settings_file, "w");
+    FILE *f = save_begin(settings_file);
     if (!f) return;
     fprintf(f, "accent=%s\nbackground=%s\ntext=%s\n",
             col[SET_ACCENT].code, col[SET_BG].code, col[SET_TEXT].code);
@@ -516,8 +592,13 @@ static void save_settings(void) {
     fprintf(f, "sccolx=%s\nsccoly=%s\nscsmooth=%d\nscxyview=%d\n", col[3].code, col[4].code, sc_smooth, sc_xyview);
     fprintf(f, "fadein=%.2f\nfadeout=%.2f\n", fade_in, fade_out);
     for (int i = 0; i < KB_COUNT; i++) fprintf(f, "bind_%d=%d\n", i, kb_key[i]);
-    if (music_dir[0]) fprintf(f, "music=%s\nmusicfrom=%s\n", music_dir, music_from);
-    fclose(f);
+    fprintf(f, "sort=%d\n", track_sort);
+    if (last_path[0]) fprintf(f, "last=%s\nlastpos=%.1f\n", last_path, last_pos);
+    int any = 0;
+    for (int i = 0; i < nfolders; i++)
+        if (folders[i].saved) { fprintf(f, "music=%s\n", folders[i].path); any = 1; }
+    if (any) fprintf(f, "musicfrom=%s\n", music_from);
+    save_commit(f, settings_file);
 }
 
 /* change the selected option row by one step (dir = +1 / -1) */
@@ -525,7 +606,7 @@ static void setting_step(int dir) {
     switch (set_row()) {
         case SET_SEEK:    seek_step = cycle_opt(seek_opts, 5, seek_step, dir); break;
         case SET_VOLSTEP: vol_step  = cycle_opt(vol_opts, 4, vol_step, dir); break;
-        case SET_START:   start_tab = (start_tab + dir + 4) % 4; break;
+        case SET_START:   start_tab = (start_tab + dir + START_TABS) % START_TABS; break;
         case SET_EXP_SCOPE: scope_on = !scope_on; settings_rows(); break;   /* shows / hides the tab and its rows */
         case SET_SC_MODE:  sc_mode  = (sc_mode + dir + 3) % 3; break;
         case SET_SC_SPAN:  sc_span  = cycle_opt(sc_span_opts, 5, sc_span, dir); break;
@@ -634,7 +715,17 @@ static volatile sig_atomic_t g_stop = 0;
 static void on_stop(int s) { (void)s; g_stop = 1; }
 static int instance_quit_requested(void) { return 0; }
 
+/* a finished ffplay or ffprobe interrupts the idle select(), so the next
+ * track starts at once instead of at the next tick */
+static void on_child(int s) { (void)s; }
+
 static void platform_init(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_child;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_stop);
     signal(SIGTERM, on_stop);
@@ -642,7 +733,6 @@ static void platform_init(void) {
 }
 
 static void platform_release(void) { }
-static const char *g_argv0 = "aqua";     /* how we were started, to start over the same way */
 #endif
 
 /* ---- child (ffplay) control ---- */
@@ -674,10 +764,14 @@ static int spawned_vol = 100;    /* -volume the running ffplay started with */
 static double restart_at = 0;    /* debounced volume restart, 0 = none */
 #endif
 
-/* play queue: the sequence next/prev walk through. It mirrors the current
- * view[] (so search results become the queue), optionally shuffled. */
+/* play queue: the sequence next/prev walk through. It is the list the current
+ * song was started from (see "play queue" below), optionally shuffled. */
 static int *queue = NULL;
 static int nqueue = 0;
+static int q_last = -1;      /* the last track played from the queue itself */
+#define MAX_UPNEXT 256
+static int upnext[MAX_UPNEXT];   /* "play this next": played before the queue goes on */
+static int nupnext = 0;
 
 /* playback clock (seconds, monotonic) */
 static double t_start_sec = 0;
@@ -736,9 +830,80 @@ static long file_mtime(const char *path) {
     ticks.LowPart = data.ftLastWriteTime.dwLowDateTime;
     return (long)(ticks.QuadPart / 10000000ULL - 11644473600ULL);
 }
+
+static long filetime_sec(const FILETIME *ft) {
+    ULARGE_INTEGER ticks;
+    ticks.HighPart = ft->dwHighDateTime;
+    ticks.LowPart = ft->dwLowDateTime;
+    return (long)(ticks.QuadPart / 10000000ULL - 11644473600ULL);
+}
+
+static int is_dir(const char *path) {
+    WCHAR w[PATH_MAX];
+    DWORD a = utf8_to_wide(path, w, PATH_MAX) ? GetFileAttributesW(w) : INVALID_FILE_ATTRIBUTES;
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static FILE *u8_fopen(const char *path, const char *mode) {
+    WCHAR wp[PATH_MAX], wm[8];
+    return utf8_to_wide(path, wp, PATH_MAX) && utf8_to_wide(mode, wm, 8) ? _wfopen(wp, wm) : NULL;
+}
+
+static int file_replace(const char *from, const char *to) {
+    WCHAR a[PATH_MAX], b[PATH_MAX];
+    return utf8_to_wide(from, a, PATH_MAX) && utf8_to_wide(to, b, PATH_MAX) &&
+           MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING);
+}
+
+static int file_remove(const char *path) {
+    WCHAR w[PATH_MAX];
+    return utf8_to_wide(path, w, PATH_MAX) && DeleteFileW(w);
+}
+
+static void make_dir(const char *path) {
+    WCHAR w[PATH_MAX];
+    if (utf8_to_wide(path, w, PATH_MAX)) CreateDirectoryW(w, NULL);
+}
+#define SEP "\\"
+#define IS_SEP(c) ((c) == '\\' || (c) == '/')
 #else
 static struct termios orig_termios;
+
+/* modification time, or 0 when there is no such file */
+static long file_mtime(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? (long)st.st_mtime : 0;
+}
+
+static int is_dir(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+static FILE *u8_fopen(const char *path, const char *mode) { return fopen(path, mode); }
+static int file_replace(const char *from, const char *to) { return rename(from, to) == 0; }
+static int file_remove(const char *path) { return remove(path) == 0; }
+static void make_dir(const char *path) { mkdir(path, 0755); }
+#define SEP "/"
+#define IS_SEP(c) ((c) == '/')
 #endif
+
+/* Files aqua owns are written next to the real one and swapped in when they
+ * are complete, so a crash or a full disk cannot leave half a playlist. */
+static FILE *save_begin(const char *path) {
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    return u8_fopen(tmp, "wb");
+}
+
+static int save_commit(FILE *f, const char *path) {
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    int ok = !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    if (ok && file_replace(tmp, path)) return 1;
+    file_remove(tmp);
+    return 0;
+}
 
 /* ---- extensions ---- */
 static int is_audio(const char *name) {
@@ -848,24 +1013,49 @@ static void shape_arabic(WCHAR *s) {
 }
 #endif
 
+/* could this text hold right-to-left letters? Everything else is already in
+ * visual order, and skipping GDI for it keeps redraws cheap. */
+#ifdef _WIN32
+static int has_rtl(const char *s) {
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s, d = (unsigned char)s[1];
+        if (c >= 0xD6 && c <= 0xDF) return 1;                          /* U+0580-07FF */
+        if (c == 0xE0 && d >= 0xA0 && d <= 0xA3) return 1;             /* U+0800-08FF */
+        if (c == 0xE2 && d == 0x80) {                                  /* right-to-left marks */
+            unsigned char e = (unsigned char)s[2];
+            if (e == 0x8F || e == 0xAB || e == 0xAE) return 1;
+        }
+        if (c == 0xEF && d >= 0xAC && d <= 0xBB) return 1;             /* presentation forms */
+    }
+    return 0;
+}
+#endif
+
 /* Reorder only a display copy; metadata remains logical-order for sorting,
  * search, and cache storage. */
 static const char *visual_text(const char *src, char *buf, size_t cap) {
 #ifdef _WIN32
+    if (!has_rtl(src)) { snprintf(buf, cap, "%s", src); return buf; }
     WCHAR logical[1024], visual[1024];
     int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, logical, _countof(logical));
     if (!n) { snprintf(buf, cap, "%s", src); return buf; }
     shape_arabic(logical);
-    HDC dc = CreateCompatibleDC(NULL);
+    static HDC dc = NULL;
+    if (!dc) dc = CreateCompatibleDC(NULL);
     if (!dc) { snprintf(buf, cap, "%s", src); return buf; }
     GCP_RESULTSW gcp; memset(&gcp, 0, sizeof gcp);
     gcp.lStructSize = sizeof gcp;
     gcp.lpOutString = visual;
     gcp.nGlyphs = (UINT)(n - 1);
     DWORD width = GetCharacterPlacementW(dc, logical, n - 1, 0, &gcp, GCP_REORDER);
-    DeleteDC(dc);
     if (!width && n > 1) { snprintf(buf, cap, "%s", src); return buf; }
     visual[n - 1] = L'\0';
+    /* joiners and direction marks have done their job: left in, they would
+     * take up a cell here and none on the screen */
+    WCHAR *w = visual;
+    for (const WCHAR *r = visual; *r; r++)
+        if (!((*r >= 0x200B && *r <= 0x200F) || (*r >= 0x202A && *r <= 0x202E) || (*r >= 0x2066 && *r <= 0x2069))) *w++ = *r;
+    *w = L'\0';
     if (!WideCharToMultiByte(CP_UTF8, 0, visual, -1, buf, (int)cap, NULL, NULL))
         snprintf(buf, cap, "%s", src);
     return buf;
@@ -875,18 +1065,29 @@ static const char *visual_text(const char *src, char *buf, size_t cap) {
 #endif
 }
 
+static int char_cells(unsigned cp);         /* lyrics_reader.h */
+
+/* the character at s: its byte length, and its code point in *cp */
+static int utf8_next(const char *s, unsigned *cp) {
+    unsigned c = (unsigned char)*s;
+    int n = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 ? 2 : 1, i = 1;
+    *cp = n == 1 ? c : c & (0x7Fu >> n);
+    while (i < n && ((unsigned char)s[i] & 0xC0) == 0x80) *cp = (*cp << 6) | (s[i++] & 63);
+    return i;
+}
+
+/* exactly `width` terminal cells of src: cut off, or padded with spaces */
 static const char *fit_text(const char *src, char *buf, size_t cap, int width) {
     size_t used = 0;
     int cells = 0;
-    while (*src && cells < width) {
-        unsigned char c = (unsigned char)*src;
-        size_t len = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 ? 2 : 1;
-        size_t available = strlen(src);
-        if (len > available || used + len >= cap) break;
-        memcpy(buf + used, src, len);
-        used += len;
+    while (*src) {
+        unsigned cp;
+        int len = utf8_next(src, &cp), w = char_cells(cp);
+        if (cells + w > width || used + (size_t)len >= cap) break;
+        memcpy(buf + used, src, (size_t)len);
+        used += (size_t)len;
         src += len;
-        cells++;
+        cells += w;
     }
     while (cells < width && used + 1 < cap) { buf[used++] = ' '; cells++; }
     buf[used] = 0;
@@ -923,12 +1124,9 @@ static char *xstrdup(const char *s) {
  * Per-track strings (path, title) live in big bump-allocated blocks: one
  * allocation per 64 KiB instead of one per string, so a large library costs
  * its text and nothing else — no per-string heap headers, no fragmentation.
- * Nothing in the arena is freed individually; the blocks are released
- * together at exit. */
+ * Nothing in the arena is freed; it lasts as long as aqua runs. */
 static char *arena_ptr = NULL;
 static size_t arena_left = 0;
-static char **arena_blocks = NULL;
-static int nblocks = 0, capblocks = 0;
 
 static char *strpool(const char *s) {
     size_t n = strlen(s) + 1;
@@ -936,25 +1134,12 @@ static char *strpool(const char *s) {
         size_t bs = (n > (64 << 10)) ? n : (64 << 10);
         char *b = malloc(bs);
         if (!b) { perror("malloc"); exit(1); }
-        if (nblocks == capblocks) {
-            capblocks = capblocks ? capblocks * 2 : 16;
-            arena_blocks = realloc(arena_blocks, capblocks * sizeof(char *));
-            if (!arena_blocks) { perror("realloc"); exit(1); }
-        }
-        arena_blocks[nblocks++] = b;
         arena_ptr = b; arena_left = bs;
     }
     char *p = arena_ptr;
     memcpy(p, s, n);
     arena_ptr += n; arena_left -= n;
     return p;
-}
-
-static void free_arena(void) {
-    for (int i = 0; i < nblocks; i++) free(arena_blocks[i]);
-    free(arena_blocks);
-    arena_blocks = NULL; nblocks = capblocks = 0;
-    arena_ptr = NULL; arena_left = 0;
 }
 
 /* ---- interning for names that repeat across tracks ----
@@ -1008,19 +1193,64 @@ static char *intern(const char *s) {
     return n->s;
 }
 
-static void free_intern(void) {
-    if (!itab) return;
-    for (size_t b = 0; b <= itab_mask; b++)
-        for (Inode *n = itab[b]; n; ) {
-            Inode *nx = n->next;
-            free(n);
-            n = nx;
-        }
-    free(itab);
-    itab = NULL; itab_mask = 0; icount = 0;
+/* ---- path index ----
+ * path -> track number, so overlapping folders, dropped files and playlists
+ * all end up at the same track. Open addressing; 0 = empty, else index + 1. */
+static int *pmap = NULL;
+static unsigned pmap_mask = 0;
+
+/* Windows paths compare without case and with either separator */
+static int path_fold(unsigned char c) {
+#ifdef _WIN32
+    if (c == '/') return '\\';
+    if (c >= 'A' && c <= 'Z') return c + 32;
+#endif
+    return c;
 }
 
-static void add_track(const char *path) {
+static unsigned path_hash(const char *s) {
+    unsigned h = 2166136261u;
+    while (*s) { h ^= (unsigned)path_fold((unsigned char)*s++); h *= 16777619u; }
+    return h ^ (h >> 15);
+}
+
+static int path_eq(const char *a, const char *b) {
+    while (*a && path_fold((unsigned char)*a) == path_fold((unsigned char)*b)) { a++; b++; }
+    return path_fold((unsigned char)*a) == path_fold((unsigned char)*b);
+}
+
+/* is `path` inside folder `dir`? */
+static int path_under(const char *path, const char *dir) {
+    while (*dir && path_fold((unsigned char)*path) == path_fold((unsigned char)*dir)) { path++; dir++; }
+    return !*dir && IS_SEP(*path);
+}
+
+static int path_find(const char *path) {
+    if (!pmap) return -1;
+    for (unsigned i = path_hash(path) & pmap_mask; pmap[i]; i = (i + 1) & pmap_mask)
+        if (path_eq(tracks[pmap[i] - 1].path, path)) return pmap[i] - 1;
+    return -1;
+}
+
+static void path_put(int idx) {
+    unsigned i = path_hash(tracks[idx].path) & pmap_mask;
+    while (pmap[i]) i = (i + 1) & pmap_mask;
+    pmap[i] = idx + 1;
+}
+
+/* rebuild for the current track numbers, with room for `want` tracks */
+static void path_index(int want) {
+    unsigned size = 1024;
+    while (size < (unsigned)want * 2) size *= 2;
+    free(pmap);
+    pmap = calloc(size, sizeof *pmap);
+    if (!pmap) { perror("calloc"); exit(1); }
+    pmap_mask = size - 1;
+    for (int i = 0; i < ntracks; i++) path_put(i);
+}
+
+/* add a file that path_find() doesn't know yet; returns its track number */
+static int add_track(const char *path, long mtime) {
     if (ntracks == capacity) {
         int newcap = capacity ? capacity * 2 : 4096;
 #ifdef _WIN32
@@ -1046,7 +1276,7 @@ static void add_track(const char *path) {
     t->path = strpool(path);
 
     /* parent folder name (album fallback), shared by every track in it */
-    char pbuf[2048];
+    char pbuf[PATH_MAX];
     snprintf(pbuf, sizeof pbuf, "%s", path);
     char *slash = last_sep(pbuf);                /* strip filename */
     if (slash) {
@@ -1057,140 +1287,68 @@ static void add_track(const char *path) {
         t->folder = intern("");
     }
 
-    t->mtime = 0;
+    t->mtime = mtime;
     t->dur = -1;
     t->title = t->artist = t->album = NULL;
     t->group = t->folder;        /* refined to album once tags are read */
     t->trackno = 0;
     t->probed = 0;
+    t->flags = 0;
+    if (!pmap || (unsigned)ntracks * 2 > pmap_mask) path_index(ntracks * 2);   /* includes this one */
+    else path_put(ntracks - 1);
+    return ntracks - 1;
 }
 
-static void scan_dir(const char *dir, int depth) {
+/* a file found by the scan: new, already known, or changed on disk */
+static void scan_file(const char *path, long mtime) {
+    int i = path_find(path);
+    if (i < 0) i = add_track(path, mtime);
+    else if (tracks[i].mtime != mtime) { tracks[i].mtime = mtime; tracks[i].probed = 0; }
+    tracks[i].flags |= TF_SEEN;
+}
+
+/* collect the audio files under dir; returns how many there are. `dir` has no
+ * trailing separator, and one directory read answers everything needed. */
+static int scan_dir(const char *dir, int depth) {
+    int found = 0;
 #ifdef _WIN32
-    char pattern[PATH_MAX];
+    char full[PATH_MAX];
     WCHAR wpattern[PATH_MAX];
-    int len = snprintf(pattern, sizeof pattern, "%s\\*", dir);
-    if (len < 0 || (size_t)len >= sizeof pattern ||
-        !utf8_to_wide(pattern, wpattern, PATH_MAX)) return;
+    int len = snprintf(full, sizeof full, "%s\\*", dir);
+    if (len < 0 || (size_t)len >= sizeof full ||
+        !utf8_to_wide(full, wpattern, PATH_MAX)) return 0;
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(wpattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
+    HANDLE h = FindFirstFileExW(wpattern, FindExInfoBasic, &fd, FindExSearchNameMatch,
+                                NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return 0;
     do {
         if (fd.cFileName[0] == L'.') continue;
-        char name[PATH_MAX], full[PATH_MAX];
+        char name[MAX_PATH * 4];
         if (!wide_to_utf8(fd.cFileName, name, sizeof name)) continue;
         int n = snprintf(full, sizeof full, "%s\\%s", dir, name);
         if (n < 0 || (size_t)n >= sizeof full) continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (depth > 0) scan_dir(full, depth - 1);
-        } else if (is_audio(name)) add_track(full);
+            if (depth > 0) found += scan_dir(full, depth - 1);
+        } else if (is_audio(name)) { scan_file(full, filetime_sec(&fd.ftLastWriteTime)); found++; }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 #else
     DIR *d = opendir(dir);
-    if (!d) return;
+    if (!d) return 0;
     struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
-        char full[2048];
-        snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
-        DIR *sub = opendir(full);
-        if (sub) {                 /* it's a directory */
-            closedir(sub);
-            if (depth > 0) scan_dir(full, depth - 1);
-        } else if (is_audio(e->d_name)) {
-            add_track(full);
-        }
+        char full[PATH_MAX];
+        struct stat st;
+        int n = snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+        if (n < 0 || (size_t)n >= sizeof full || stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth > 0) found += scan_dir(full, depth - 1);
+        } else if (is_audio(e->d_name)) { scan_file(full, (long)st.st_mtime); found++; }
     }
     closedir(d);
 #endif
-}
-
-/* does this folder hold at least one audio file, as deep as the scan looks? */
-static int dir_has_audio(const char *dir, int depth) {
-#ifdef _WIN32
-    char pattern[PATH_MAX];
-    WCHAR wpattern[PATH_MAX];
-    int len = snprintf(pattern, sizeof pattern, "%s\\*", dir);
-    if (len < 0 || (size_t)len >= sizeof pattern ||
-        !utf8_to_wide(pattern, wpattern, PATH_MAX)) return 0;
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(wpattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    int found = 0;
-    do {
-        if (fd.cFileName[0] == L'.') continue;
-        char name[PATH_MAX], full[PATH_MAX];
-        if (!wide_to_utf8(fd.cFileName, name, sizeof name)) continue;
-        int n = snprintf(full, sizeof full, "%s\\%s", dir, name);
-        if (n < 0 || (size_t)n >= sizeof full) continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (depth > 0) found = dir_has_audio(full, depth - 1);
-        } else if (is_audio(name)) found = 1;
-    } while (!found && FindNextFileW(h, &fd));
-    FindClose(h);
     return found;
-#else
-    DIR *d = opendir(dir);
-    if (!d) return 0;
-    struct dirent *e;
-    int found = 0;
-    while (!found && (e = readdir(d))) {
-        if (e->d_name[0] == '.') continue;
-        char full[2048];
-        snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
-        DIR *sub = opendir(full);
-        if (sub) {
-            closedir(sub);
-            if (depth > 0) found = dir_has_audio(full, depth - 1);
-        } else if (is_audio(e->d_name)) found = 1;
-    }
-    closedir(d);
-    return found;
-#endif
-}
-
-/* Settings > Music folder, Enter: check what was typed and, if it is a folder
- * with music in it, save it and ask the main loop to start over on it.
- * Nothing is changed (and aqua keeps playing) when the path is no good. */
-static void music_apply(void) {
-    char in[sizeof pbuf];
-    snprintf(in, sizeof in, "%s", pbuf);
-    char *p = in;
-    while (*p == ' ' || *p == '"' || *p == '\'') p++;             /* pasted paths come quoted */
-    size_t L = strlen(p);
-    while (L && (p[L - 1] == ' ' || p[L - 1] == '"' || p[L - 1] == '\'')) p[--L] = '\0';
-    if (L == 0 || strcasecmp(p, "default") == 0) {               /* back to the launch folder */
-        if (!music_dir[0]) { set_msg = "already using the folder aqua was started on"; return; }
-        music_dir[0] = music_from[0] = '\0';
-        save_settings();
-        relaunch = 1;
-        return;
-    }
-    char abs[PATH_MAX];
-#ifndef _WIN32
-    char ex[PATH_MAX];
-    if (p[0] == '~' && (p[1] == '/' || p[1] == '\0') && getenv("HOME")) {   /* no shell here to expand ~ */
-        snprintf(ex, sizeof ex, "%s%s", getenv("HOME"), p + 1);
-        p = ex;
-    }
-#endif
-    if (!abs_path(p, abs)) { set_msg = "no such folder"; return; }
-    DIR *d = opendir(abs);
-    if (!d) { set_msg = "that is not a folder"; return; }
-    closedir(d);
-    if (!dir_has_audio(abs, 6)) { set_msg = "no audio files in that folder"; return; }
-    if (strcmp(abs, lib_dir) == 0 && strcmp(abs, music_dir) == 0) { set_msg = "already playing that folder"; return; }
-    snprintf(music_dir, sizeof music_dir, "%s", abs);
-    snprintf(music_from, sizeof music_from, "%s", launch_arg);
-    save_settings();
-    relaunch = 1;
-}
-
-static int cmp_track(const void *a, const void *b) {
-    char na[1024], nb[1024];
-    return strcasecmp(track_name((const Track *)a, na, sizeof na),
-                      track_name((const Track *)b, nb, sizeof nb));
 }
 
 /* group = album when tagged, otherwise the parent folder name */
@@ -1219,9 +1377,7 @@ static char *intern_clean(const char *s) {
 /* ---- metadata via ffprobe (duration + title/artist/album/track) ----
  * ffprobe is launched directly with the path as one argv element (no shell,
  * and no cmd.exe on Windows either), so filenames can't inject commands — a
- * name like $(touch pwned).mp3 is just a name. Returns 1 when the probe is
- * definitive (ffprobe ran, even if it found no duration), 0 when ffprobe
- * itself couldn't run — the file is then retried next session. */
+ * name like $(touch pwned).mp3 is just a name. */
 
 static void probe_line(Track *t, char *line) {
     char *eq = strchr(line, '=');
@@ -1230,6 +1386,11 @@ static void probe_line(Track *t, char *line) {
     char *key = line, *val = eq + 1;
     size_t L = strlen(val);
     while (L && (val[L-1] == '\n' || val[L-1] == '\r')) val[--L] = '\0';
+    if (L > 1000) {                      /* cut an absurdly long tag between characters */
+        L = 1000;
+        while (L && ((unsigned char)val[L] & 0xC0) == 0x80) L--;
+        val[L] = '\0';
+    }
     if (strcmp(key, "duration") == 0)             t->dur = atof(val) > 0 ? atof(val) : -1;
     else if (strcasecmp(key, "TAG:title") == 0)   t->title  = dup_clean(val);
     else if (strcasecmp(key, "TAG:artist") == 0)  t->artist = intern_clean(val);
@@ -1239,13 +1400,47 @@ static void probe_line(Track *t, char *line) {
 
 #include "lyrics.h"
 #include "lyrics_reader.h"
+
+/* One running ffprobe. Its output is collected without blocking, so several
+ * can work at once while the player keeps responding. The file is identified
+ * by its path: track numbers may shift while a probe is running. */
+#define PROBE_META 8192                  /* plenty for four tags and a duration */
+typedef struct {
+    int busy, lyrics;                    /* lyrics: read every tag, not just the main ones */
+    const char *path;
+    char *out;
+    size_t len, cap;
 #ifdef _WIN32
-static int probe_track(Track *t, char *flat) {
+    HANDLE proc, rd;
+#else
+    pid_t pid;
+    int fd;
+#endif
+} Probe;
+
+static void probe_append(Probe *p, const char *buf, size_t n) {
+    size_t copy = n < p->cap - p->len ? n : p->cap - p->len;
+    memcpy(p->out + p->len, buf, copy);
+    p->len += copy;
+    p->out[p->len] = '\0';
+}
+
+/* returns 0 when ffprobe could not be started */
+static int probe_start(Probe *p, const char *path, int lyrics) {
+    if (!p->out) {                       /* a Probe is always used for the same kind of query */
+        p->cap = lyrics ? LYRIC_BYTES : PROBE_META;
+        p->out = xmalloc(p->cap + 1);
+    }
+    p->len = 0;
+    p->out[0] = '\0';
+    p->path = path;
+    p->lyrics = lyrics;
+#ifdef _WIN32
     WCHAR cmd[PATH_MAX + 256], wpath[PATH_MAX];
-    const WCHAR *prefix = flat ? L"ffprobe -v error -show_entries format_tags:stream_tags -of flat -i " : L"ffprobe -v error -show_entries "
+    const WCHAR *prefix = lyrics ? L"ffprobe -v error -show_entries format_tags:stream_tags -of flat -i " : L"ffprobe -v error -show_entries "
         L"format=duration:format_tags=title,artist,album,track,TITLE,ARTIST,ALBUM,TRACK "
         L"-of default=noprint_wrappers=1 -i ";
-    if (!utf8_to_wide(t->path, wpath, PATH_MAX) || wcslen(prefix) >= _countof(cmd)) return 0;
+    if (!utf8_to_wide(path, wpath, PATH_MAX) || wcslen(prefix) >= _countof(cmd)) return 0;
     wcscpy(cmd, prefix);
     quote_arg_w(cmd, _countof(cmd), wcslen(cmd), wpath);
 
@@ -1262,48 +1457,17 @@ static int probe_track(Track *t, char *flat) {
     si.hStdError  = (nul != INVALID_HANDLE_VALUE) ? nul : wr;
     si.hStdInput  = INVALID_HANDLE_VALUE;
     PROCESS_INFORMATION pi; memset(&pi, 0, sizeof pi);
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE,
-                       CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        CloseHandle(rd); CloseHandle(wr);
-        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-        return 0;                        /* ffprobe missing: retried next run */
-    }
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    /* our copies go before another child is started, or it would inherit the
+     * write end and this pipe would not end with its own process */
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) { CloseHandle(rd); return 0; }
     job_add(pi.hProcess);
     CloseHandle(pi.hThread);
-    CloseHandle(wr);                     /* our copy: child's stays open */
-
-    /* read the whole answer, then reap */
-    int definitive = 0;
-    char buf[1024], line[1024];
-    size_t lin = 0, used = 0;
-    DWORD n;
-    while (ReadFile(rd, buf, sizeof buf, &n, NULL) && n) {
-        if (flat) {
-            size_t copy = n < LYRIC_BYTES-used ? n : LYRIC_BYTES-used;
-            memcpy(flat+used, buf, copy);
-            used += copy;
-            flat[used] = 0;
-            continue;
-        }
-        for (DWORD i = 0; i < n; i++) {
-            char c = buf[i];
-            if (c != '\n' && lin + 1 < sizeof line) line[lin++] = c;
-            else {
-                line[lin] = '\0'; lin = 0;
-                probe_line(t, line);
-            }
-        }
-    }
-    if (lin) { line[lin] = '\0'; probe_line(t, line); }   /* unterminated tail */
-    if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0) definitive = 1;
-    CloseHandle(pi.hProcess);
-    CloseHandle(rd);
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!flat) apply_group(t);
-    return definitive;
-}
+    p->proc = pi.hProcess;
+    p->rd = rd;
 #else
-static int probe_track(Track *t, char *flat) {
     int fds[2];
     if (pipe(fds) != 0) return 0;
     pid_t pid = fork();
@@ -1312,78 +1476,134 @@ static int probe_track(Track *t, char *flat) {
         close(fds[0]);
         dup2(fds[1], STDOUT_FILENO);
         close(fds[1]);
-        int n = open("/dev/null", O_WRONLY);
-        if (n >= 0) dup2(n, STDERR_FILENO);
+        int n = open("/dev/null", O_RDWR);
+        if (n >= 0) { dup2(n, STDIN_FILENO); dup2(n, STDERR_FILENO); }
         execlp("ffprobe", "ffprobe", "-v", "error", "-show_entries",
-               flat ? "format_tags:stream_tags" : "format=duration:format_tags=title,artist,album,track,TITLE,ARTIST,ALBUM,TRACK",
-               "-of", flat ? "flat" : "default=noprint_wrappers=1", "-i", t->path, (char *)NULL);
+               lyrics ? "format_tags:stream_tags" : "format=duration:format_tags=title,artist,album,track,TITLE,ARTIST,ALBUM,TRACK",
+               "-of", lyrics ? "flat" : "default=noprint_wrappers=1", "-i", path, (char *)NULL);
         _exit(127);                    /* ffprobe missing */
     }
     close(fds[1]);
-    int definitive = 0;
-    FILE *p = fdopen(fds[0], "r");
-    if (p) {
-        char line[1024];
-        if (flat) {
-            size_t used = fread(flat, 1, LYRIC_BYTES, p);
-            flat[used] = 0;
-            while (fread(line, 1, sizeof line, p)) {}
-        } else while (fgets(line, sizeof line, p)) probe_line(t, line);
-        fclose(p);
-        int st = 0;
-        if (waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) != 127)
-            definitive = 1;
-    } else {
-        close(fds[0]);
-        waitpid(pid, NULL, 0);
-    }
-    if (!flat) apply_group(t);
-    return definitive;
-}
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    p->pid = pid;
+    p->fd = fds[0];
 #endif
+    p->busy = 1;
+    return 1;
+}
 
-static int probe_meta(Track *t) { return probe_track(t, NULL); }
+/* Collect what has arrived. 0 = still running, 1 = finished (even if ffprobe
+ * found nothing to report), -1 = ffprobe itself could not run. */
+static int probe_poll(Probe *p) {
+    char buf[4096];
+#ifdef _WIN32
+    for (;;) {
+        DWORD n = 0, avail = 0;
+        if (!PeekNamedPipe(p->rd, NULL, 0, NULL, &avail, NULL)) break;      /* closed: done */
+        if (!avail) return 0;
+        if (!ReadFile(p->rd, buf, sizeof buf, &n, NULL) || !n) break;
+        probe_append(p, buf, n);
+    }
+    int ok = WaitForSingleObject(p->proc, 2000) == WAIT_OBJECT_0;
+    CloseHandle(p->proc);
+    CloseHandle(p->rd);
+#else
+    for (;;) {
+        ssize_t n = read(p->fd, buf, sizeof buf);
+        if (n > 0) { probe_append(p, buf, (size_t)n); continue; }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        break;
+    }
+    close(p->fd);
+    int st = 0;
+    pid_t r;
+    while ((r = waitpid(p->pid, &st, 0)) < 0 && errno == EINTR) {}
+    int ok = r == p->pid && WIFEXITED(st) && WEXITSTATUS(st) != 127;
+#endif
+    p->busy = 0;
+    return ok ? 1 : -1;
+}
 
-static void load_lyrics(Track *t) {
+static void probe_cancel(Probe *p) {
+    if (!p->busy) return;
+#ifdef _WIN32
+    TerminateProcess(p->proc, 0);
+    CloseHandle(p->proc);
+    CloseHandle(p->rd);
+#else
+    close(p->fd);
+    kill(p->pid, SIGKILL);
+    while (waitpid(p->pid, NULL, 0) < 0 && errno == EINTR) {}
+#endif
+    p->busy = 0;
+}
+
+/* take over the tags a finished probe reported */
+static void probe_apply(Track *t, char *out) {
+    t->dur = -1;
+    t->title = t->artist = t->album = NULL;
+    t->trackno = 0;
+    while (*out) {
+        char *nl = out + strcspn(out, "\n");
+        int more = *nl != '\0';
+        *nl = '\0';
+        probe_line(t, out);
+        out = nl + more;
+    }
+    apply_group(t);
+}
+
+/* ---- lyrics of the playing track ----
+ * A sidecar .lrc is read on the spot. Embedded lyrics need ffprobe, which runs
+ * in the background so a song's sound never waits for its lyrics. */
+static Probe lyric_probe;
+static char *sidecar_text = NULL;        /* an untimed sidecar: used if the file has no timed lyrics */
+
+static int has_lyrics(void) { return cur >= 0 && (lyric_timed || metadata_lyrics); }
+
+/* `flat` is ffprobe's answer, or NULL if there is none */
+static void lyrics_finish(char *flat) {
     int was_open = reader_open;
-    cue_count = lyric_timed = metadata_lyrics = reader_open = 0;
+    if (flat) read_lyric_tags(flat);
+    if (!cue_count && sidecar_text) {
+        strcpy(lyric_data, sidecar_text);
+        metadata_lyrics = 1;
+    }
+    free(sidecar_text);
+    sidecar_text = NULL;
+    reader_open = was_open && (lyric_timed || metadata_lyrics);
+}
+
+static void lyrics_begin(const Track *t) {
+    probe_cancel(&lyric_probe);
+    free(sidecar_text);
+    sidecar_text = NULL;
+    cue_count = lyric_timed = metadata_lyrics = 0;
     reader_top = reader_width = 0;
     if (!lyric_data) lyric_data = xmalloc(LYRIC_BYTES + 1);
     if (!cues) cues = xmalloc(LYRIC_LINES * sizeof *cues);
     char sidecar[PATH_MAX + 5];
     snprintf(sidecar, sizeof sidecar, "%s", t->path);
     char *ext = strrchr(sidecar, '.');
-    if (ext) {
-        strcpy(ext, ".lrc");
-#ifdef _WIN32
-        WCHAR wide[PATH_MAX + 5];
-        FILE *f = utf8_to_wide(sidecar, wide, _countof(wide)) ? _wfopen(wide, L"rb") : NULL;
-#else
-        FILE *f = fopen(sidecar, "rb");
-#endif
-        if (f) {
-            size_t used = fread(lyric_data, 1, LYRIC_BYTES, f);
-            fclose(f);
-            lyric_data[used] = 0;
-            char *original = xstrdup(lyric_data);
-            parse_lyrics(lyric_data);
-            if (!cue_count && used) { strcpy(lyric_data, original); metadata_lyrics = 1; }
-            free(original);
-        }
+    FILE *f = NULL;
+    if (ext) { strcpy(ext, ".lrc"); f = u8_fopen(sidecar, "rb"); }
+    if (f) {
+        size_t used = fread(lyric_data, 1, LYRIC_BYTES, f);
+        fclose(f);
+        lyric_data[used] = 0;
+        sidecar_text = used ? xstrdup(lyric_data) : NULL;
+        parse_lyrics(lyric_data);
     }
-    if (!cue_count) {
-        char *sidecar_text = metadata_lyrics ? xstrdup(lyric_data) : NULL;
-        char *flat = xmalloc(LYRIC_BYTES + 1);
-        flat[0] = 0;
-        if (probe_track(t, flat)) { read_lyric_tags(flat); reader_open = 0; }
-        free(flat);
-        if (!cue_count && sidecar_text) {
-            strcpy(lyric_data, sidecar_text);
-            metadata_lyrics = 1;
-        }
-        free(sidecar_text);
-    }
-    reader_open = was_open && (lyric_timed || metadata_lyrics);
+    if (cue_count || !probe_start(&lyric_probe, t->path, 1)) lyrics_finish(NULL);
+}
+
+static void lyrics_tick(void) {
+    int r = lyric_probe.busy ? probe_poll(&lyric_probe) : 0;
+    if (r && cur >= 0 && tracks[cur].path == lyric_probe.path)
+        lyrics_finish(r > 0 ? lyric_probe.out : NULL);
 }
 
 static int import_lyrics(int index, const char *source) {
@@ -1429,7 +1649,7 @@ static int import_lyrics(int index, const char *source) {
     if (fclose(out)) ok = 0;
     if (!ok) remove(target);
 #endif
-    if (ok && index == cur) load_lyrics(&tracks[index]);
+    if (ok && index == cur) lyrics_begin(&tracks[index]);
     return ok;
 }
 
@@ -1441,50 +1661,51 @@ static int import_lyrics(int index, const char *source) {
  * Only new or modified files are probed; everything else is read from here.
  * Files ffprobe couldn't get a duration from are stored with dur -1 so they
  * aren't re-probed on every launch either. Text fields are escaped with
- * put_escaped(), so newlines/tabs/backslashes can never corrupt a line. */
+ * put_escaped(), so newlines/tabs/backslashes can never corrupt a line.
+ * The cache is only in memory while it is being merged, in either direction. */
 typedef struct {
     char *path; long mtime; double dur; int trackno;
     char *title, *artist, *album;
-    int dead;      /* consumed by a track this session; dropped after merge */
 } CacheEnt;
 static CacheEnt *cache = NULL;
-static int ncache = 0, capcache = 0;
+static int ncache = 0;
 static char cache_file[PATH_MAX];
+static char added_file[PATH_MAX];        /* songs dropped onto the player */
+static char playlist_dir[PATH_MAX];      /* one .m3u8 per playlist */
 
 static int cmp_cache(const void *a, const void *b) {
     return strcmp(((const CacheEnt *)a)->path, ((const CacheEnt *)b)->path);
 }
 
 static void init_cache_path(void) {
-#ifdef _WIN32
-    const char *base = getenv("LOCALAPPDATA");
-    if (!base || !*base) base = getenv("USERPROFILE");
-    if (!base || !*base) base = ".";
     char dir[PATH_MAX];
-    snprintf(dir, sizeof dir, "%.*s\\aqua", (int)(sizeof dir - 32), base);
-    _mkdir(dir);
-    snprintf(cache_file, sizeof cache_file, "%.*s\\library.tsv",
-             (int)(sizeof cache_file - 20), dir);
-    snprintf(settings_file, sizeof settings_file, "%.*s\\settings",
-             (int)(sizeof settings_file - 20), dir);
+#ifdef _WIN32
+    const WCHAR *wbase = _wgetenv(L"LOCALAPPDATA");
+    char base[PATH_MAX];
+    if (!wbase || !*wbase) wbase = _wgetenv(L"USERPROFILE");
+    if (!wbase || !*wbase || !wide_to_utf8(wbase, base, sizeof base)) strcpy(base, ".");
+    snprintf(dir, sizeof dir, "%.*s\\aqua", (int)(sizeof dir - 64), base);
+    make_dir(dir);
+    snprintf(cache_file, sizeof cache_file, "%.*s\\library.tsv", (int)(sizeof cache_file - 20), dir);
 #else
     const char *home = getenv("HOME");
     if (!home || !*home) home = ".";
-    char dir[PATH_MAX];
-    snprintf(dir, sizeof dir, "%.*s/.cache", (int)(sizeof dir - 32), home);
-    mkdir(dir, 0755);
-    snprintf(dir, sizeof dir, "%.*s/.cache/aqua", (int)(sizeof dir - 32), home);
-    mkdir(dir, 0755);
+    snprintf(dir, sizeof dir, "%.*s/.cache", (int)(sizeof dir - 64), home);
+    make_dir(dir);
+    snprintf(dir, sizeof dir, "%.*s/.cache/aqua", (int)(sizeof dir - 64), home);
+    make_dir(dir);
     snprintf(cache_file, sizeof cache_file, "%.*s/library.tsv",
              (int)(sizeof cache_file - 20), dir);
-    /* settings live with other per-user config, not in the cache */
-    snprintf(dir, sizeof dir, "%.*s/.config", (int)(sizeof dir - 32), home);
-    mkdir(dir, 0755);
-    snprintf(dir, sizeof dir, "%.*s/.config/aqua", (int)(sizeof dir - 32), home);
-    mkdir(dir, 0755);
-    snprintf(settings_file, sizeof settings_file, "%.*s/settings",
-             (int)(sizeof settings_file - 20), dir);
+    /* settings and playlists live with other per-user config, not in the cache */
+    snprintf(dir, sizeof dir, "%.*s/.config", (int)(sizeof dir - 64), home);
+    make_dir(dir);
+    snprintf(dir, sizeof dir, "%.*s/.config/aqua", (int)(sizeof dir - 64), home);
+    make_dir(dir);
 #endif
+    int room = (int)(sizeof dir - 20);
+    snprintf(settings_file, sizeof settings_file, "%.*s" SEP "settings", room, dir);
+    snprintf(added_file, sizeof added_file, "%.*s" SEP "added.m3u8", room, dir);
+    snprintf(playlist_dir, sizeof playlist_dir, "%.*s" SEP "playlists", room, dir);
 }
 
 /* take the next tab-delimited field, advancing *pp past the tab */
@@ -1549,8 +1770,14 @@ static void big_free(void *p) {
 #endif
 }
 
+static void free_cache(void) {
+    big_free(cache); cache = NULL; ncache = 0;
+    big_free(cache_buf); cache_buf = NULL;
+}
+
 static void load_cache(void) {
-    FILE *f = fopen(cache_file, "rb");
+    free_cache();
+    FILE *f = u8_fopen(cache_file, "rb");
     if (!f) return;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
     long sz = ftell(f);
@@ -1570,8 +1797,7 @@ static void load_cache(void) {
     int lines = 1;
     for (size_t i = 0; i < got; i++)
         if (cache_buf[i] == '\n') lines++;
-    capcache = lines;
-    cache = big_alloc((size_t)capcache * sizeof(CacheEnt));
+    cache = big_alloc((size_t)lines * sizeof(CacheEnt));
     if (!cache) { big_free(cache_buf); cache_buf = NULL; return; }
 
     ncache = 0;
@@ -1597,9 +1823,7 @@ static void load_cache(void) {
         e->title  = *title  ? unescape_in(title)  : NULL;
         e->artist = *artist ? unescape_in(artist) : NULL;
         e->album  = *album  ? unescape_in(album)  : NULL;
-        e->dead = 0;
     }
-    if (ncache == 0) { big_free(cache); cache = NULL; capcache = 0; }
     if (ncache) qsort(cache, ncache, sizeof(CacheEnt), cmp_cache);
 }
 
@@ -1610,50 +1834,65 @@ static CacheEnt *cache_lookup(const char *path, long mtime) {
     return (e && e->mtime == mtime) ? e : NULL;
 }
 
-/* insert or update an entry from a track (linear; runs once at save time) */
-static void cache_upsert(const Track *t, const char *abspath) {
-    CacheEnt *e = NULL;
-    for (int i = 0; i < ncache; i++)
-        if (strcmp(cache[i].path, abspath) == 0) { e = &cache[i]; break; }
-    if (!e) {
-        if (ncache == capcache) {
-            capcache = capcache ? capcache * 2 : 256;
-            cache = realloc(cache, capcache * sizeof(CacheEnt));
-            if (!cache) { perror("realloc"); exit(1); }
-        }
-        e = &cache[ncache++];
-        e->path = xstrdup(abspath);
-        e->title = e->artist = e->album = NULL;
-    } else {
-        free(e->title); free(e->artist); free(e->album);   /* cache owns its strings */
+/* fill in the tags of every track that has none yet from the cache */
+static void cache_fill(void) {
+    int need = 0;
+    for (int i = 0; i < ntracks && !need; i++) need = !tracks[i].probed;
+    if (!need) return;
+    load_cache();
+    for (int i = 0; i < ntracks; i++) {
+        Track *t = &tracks[i];
+        CacheEnt *e = t->probed ? NULL : cache_lookup(t->path, t->mtime);
+        if (!e) continue;
+        t->dur = e->dur;                 /* may be -1: probed, no duration */
+        t->trackno = e->trackno;
+        t->title  = e->title  ? strpool(e->title) : NULL;
+        t->artist = e->artist ? intern(e->artist) : NULL;
+        t->album  = e->album  ? intern(e->album)  : NULL;
+        t->probed = 1;
+        apply_group(t);
     }
-    e->mtime = t->mtime; e->dur = t->dur; e->trackno = t->trackno;
-    e->title  = t->title  ? xstrdup(t->title)  : NULL;
-    e->artist = t->artist ? xstrdup(t->artist) : NULL;
-    e->album  = t->album  ? xstrdup(t->album)  : NULL;
-    e->dead = 0;
+    free_cache();
+#ifdef __GLIBC__
+    malloc_trim(0);                      /* hand the buffer's pages back to the OS */
+#endif
 }
 
+static void cache_line(FILE *f, long mtime, double dur, int trackno,
+                       const char *title, const char *artist, const char *album, const char *path) {
+    fprintf(f, "%ld\t%.3f\t%d\t", mtime, dur, trackno);
+    put_escaped(f, title  ? title  : ""); fputc('\t', f);
+    put_escaped(f, artist ? artist : ""); fputc('\t', f);
+    put_escaped(f, album  ? album  : ""); fputc('\t', f);
+    put_escaped(f, path); fputc('\n', f);
+}
+
+/* Merge this run's tracks into the file. Entries for other folders are kept;
+ * entries inside a folder that was just scanned, for files that are no longer
+ * there, are dropped so the cache doesn't grow forever. */
 static void save_cache(void) {
     if (!cache_file[0]) return;
+    load_cache();
+    FILE *f = save_begin(cache_file);
+    if (!f) { free_cache(); return; }
     for (int i = 0; i < ntracks; i++) {
-        if (!tracks[i].probed) continue;
-        char rp[PATH_MAX];
-        const char *ap = abs_path(tracks[i].path, rp) ? rp : tracks[i].path;
-        cache_upsert(&tracks[i], ap);
+        const Track *t = &tracks[i];
+        if (t->probed) cache_line(f, t->mtime, t->dur, t->trackno, t->title, t->artist, t->album, t->path);
     }
-    FILE *f = fopen(cache_file, "w");
-    if (!f) return;
     for (int i = 0; i < ncache; i++) {
-        CacheEnt *e = &cache[i];
-        fprintf(f, "%ld\t%.3f\t%d\t", e->mtime, e->dur, e->trackno);
-        put_escaped(f, e->title  ? e->title  : ""); fputc('\t', f);
-        put_escaped(f, e->artist ? e->artist : ""); fputc('\t', f);
-        put_escaped(f, e->album  ? e->album  : ""); fputc('\t', f);
-        put_escaped(f, e->path); fputc('\n', f);
+        const CacheEnt *e = &cache[i];
+        if (i && strcmp(e->path, cache[i - 1].path) == 0) continue;
+        int k = path_find(e->path), stale = 0;
+        if (k >= 0 && tracks[k].probed) continue;            /* written above */
+        for (int d = 0; k < 0 && d < nfolders && !stale; d++)
+            stale = folders[d].loaded && !folders[d].missing && path_under(e->path, folders[d].path);
+        if (!stale) cache_line(f, e->mtime, e->dur, e->trackno, e->title, e->artist, e->album, e->path);
     }
-    fclose(f);
+    save_commit(f, cache_file);
+    free_cache();
 }
+
+#include "playlists.h"
 
 /* ---- terminal ---- */
 static void term_raw(void) {
@@ -1680,6 +1919,9 @@ static void term_raw(void) {
     raw.c_cc[VTIME] = 0;
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
 #endif
+#ifndef _WIN32
+    printf("\033[?2004h");    /* bracketed paste: a dropped file arrives as one paste */
+#endif
     printf("\033[?25l");      /* hide cursor */
     fflush(stdout);
 }
@@ -1694,6 +1936,7 @@ static void term_restore(void) {
     if (orig_out_cp) SetConsoleOutputCP(orig_out_cp);
 #else
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
+    printf("\033[?2004l");
     if (col[SET_BG].sgr[0]) printf("\033[0m\033[2J\033[H");   /* don't leave our background behind */
     printf("\033[?25h\033[0m\n");  /* show cursor */
     fflush(stdout);
@@ -1976,6 +2219,11 @@ static int child_finished(void) {
     pid_t r = waitpid(child, &st, WNOHANG);
     if (r != child) return 0;
     child = -1;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 127) {       /* or it would race through the whole library */
+        cur = -1;
+        notice("Could not start ffplay - install ffmpeg and make sure it is on PATH");
+        return 0;
+    }
     return 1;
 #endif
 }
@@ -2045,7 +2293,7 @@ static void start_ffplay(int idx, double startpos) {
 static void play_track(int idx, double startpos) {
     if (idx < 0 || idx >= ntracks) return;
     stop_child();
-    if (cur != idx || startpos <= 0) load_lyrics(&tracks[idx]);
+    int fresh = cur != idx || startpos <= 0;
     cur = idx;
     play_gen++;
     base_elapsed = startpos > 0 ? startpos : 0;
@@ -2061,6 +2309,10 @@ static void play_track(int idx, double startpos) {
 #endif
     start_ffplay(idx, startpos);
     intentional = 0;
+    if (fresh) lyrics_begin(&tracks[idx]);     /* after the sound: it must not wait */
+#ifdef _WIN32
+    if (!child_h) { cur = -1; notice("Could not start ffplay - install ffmpeg and make sure it is on PATH"); }
+#endif
 }
 
 static void toggle_pause(void) {
@@ -2093,30 +2345,6 @@ static void toggle_pause(void) {
         paused = 1;
     }
 #endif
-}
-
-/* position of a track index within the play queue, or -1 if not queued */
-static int queue_pos(int track) {
-    for (int i = 0; i < nqueue; i++)
-        if (queue[i] == track) return i;
-    return -1;
-}
-
-/* (re)build the play queue from the current view; keep `cur` first so the
- * next pick is fresh. Call this whenever the view or shuffle state changes. */
-static void build_queue(void) {
-    nqueue = nview;
-    for (int i = 0; i < nview; i++) queue[i] = view[i];
-    if (shuffle) {
-        for (int i = nqueue - 1; i > 0; i--) {     /* Fisher-Yates */
-            int j = rand() % (i + 1);
-            int tmp = queue[i]; queue[i] = queue[j]; queue[j] = tmp;
-        }
-    }
-    if (cur >= 0) {                                 /* move current track to front */
-        int p = queue_pos(cur);
-        if (p > 0) { int tmp = queue[0]; queue[0] = queue[p]; queue[p] = tmp; }
-    }
 }
 
 /* case-insensitive substring match */
@@ -2154,68 +2382,146 @@ static int cmp_by_trackno(const Track *ta, const Track *tb) {
     return strcasecmp(disp_title(ta, ba, sizeof ba), disp_title(tb, bb, sizeof bb));
 }
 
-/* order the view depending on context:
- *   0 = by title (Tracks tab)
- *   1 = by track number (opened album)
- *   2 = by album, then track number (opened artist)
- *   3 = by filename (opened folder) */
+/* What a list of tracks is made of: the tab, the album/folder/artist/playlist
+ * opened in it, and the search. The visible list has one and so has the play
+ * queue, which is why browsing around doesn't disturb what plays next. */
+typedef struct { int tab, in; char key[1024], query[sizeof query]; } ListSrc;
+static ListSrc view_src, queue_src;
+
+enum { BY_TITLE, BY_ARTIST, BY_NEWEST, BY_LENGTH, BY_TRACKNO, BY_ALBUM, BY_FILENAME };
+static int cmp_order = BY_TITLE;         /* what cmp_view() sorts by */
+
 static int cmp_view(const void *a, const void *b) {
     const Track *ta = &tracks[*(const int *)a];
     const Track *tb = &tracks[*(const int *)b];
-    if (view_sort == 1) return cmp_by_trackno(ta, tb);
-    if (view_sort == 2) {
-        int c = strcasecmp(ta->group, tb->group);
-        if (c) return c;
-        return cmp_by_trackno(ta, tb);
-    }
-    if (view_sort == 3) {
-        char fa[1024], fb[1024];
-        return strcasecmp(track_name(ta, fa, sizeof fa), track_name(tb, fb, sizeof fb));
-    }
     char ba[1024], bb[1024];
-    int c = strcasecmp(disp_title(ta, ba, sizeof ba), disp_title(tb, bb, sizeof bb));   /* Tracks tab: by title */
-    if (c) return c;
-    char na[1024], nb[1024];
-    return strcasecmp(track_name(ta, na, sizeof na), track_name(tb, nb, sizeof nb));
+    int c = 0;
+    switch (cmp_order) {
+        case BY_TRACKNO:  c = cmp_by_trackno(ta, tb); break;
+        case BY_ALBUM:    c = strcasecmp(ta->group, tb->group); if (!c) c = cmp_by_trackno(ta, tb); break;
+        case BY_FILENAME: break;
+        case BY_ARTIST: {                /* untagged songs last */
+            const char *aa = ta->artist ? ta->artist : "", *ab = tb->artist ? tb->artist : "";
+            c = (!*aa || !*ab) ? !*aa - !*ab : strcasecmp(aa, ab);
+            if (!c) c = strcasecmp(ta->group, tb->group);
+            if (!c) c = cmp_by_trackno(ta, tb);
+            break;
+        }
+        case BY_NEWEST:   c = (tb->mtime > ta->mtime) - (tb->mtime < ta->mtime); break;
+        case BY_LENGTH:   c = (ta->dur > tb->dur) - (ta->dur < tb->dur); break;
+    }
+    if (!c && cmp_order != BY_FILENAME)
+        c = strcasecmp(disp_title(ta, ba, sizeof ba), disp_title(tb, bb, sizeof bb));
+    if (!c) c = strcasecmp(track_name(ta, ba, sizeof ba), track_name(tb, bb, sizeof bb));
+    return c ? c : *(const int *)a - *(const int *)b;    /* qsort isn't stable: decide every tie */
 }
 
-/* rebuild the track view: all tracks (Tracks tab) or one album's tracks
- * (when an album is opened), filtered by the query. */
-static void rebuild_view(void) {
-    if (!view) view = xmalloc((ntracks ? ntracks : 1) * sizeof(int));
-    nview = 0;
-    for (int i = 0; i < ntracks; i++) {
-        if (in_album && cur_album &&
-            strcasecmp(browse_key(&tracks[i]), cur_album) != 0) continue;
-        if (!track_matches(&tracks[i], query)) continue;
-        view[nview++] = i;
+/* write the tracks of list `s`, in order, to out[]; returns how many */
+static int collect(const ListSrc *s, int *out) {
+    int n = 0;
+    if (s->in && s->tab == TAB_PLAYLISTS) {              /* in the order the user gave it */
+        int p = pl_find(s->key);
+        for (int i = 0; p >= 0 && i < pls[p].n; i++)
+            if (track_matches(&tracks[pls[p].item[i]], s->query)) out[n++] = pls[p].item[i];
+        return n;
     }
-    /* opened album -> by track no; opened artist -> by album then track no */
-    view_sort = !in_album ? 0 : (tab == TAB_ARTISTS ? 2 : tab == TAB_FOLDERS ? 3 : 1);
-    qsort(view, nview, sizeof(int), cmp_view);
+    for (int i = 0; i < ntracks; i++) {
+        if (!in_library(&tracks[i])) continue;
+        if (s->in && strcasecmp(browse_key(&tracks[i], s->tab), s->key) != 0) continue;
+        if (!track_matches(&tracks[i], s->query)) continue;
+        out[n++] = i;
+    }
+    cmp_order = !s->in ? track_sort : s->tab == TAB_ARTISTS ? BY_ALBUM
+              : s->tab == TAB_FOLDERS ? BY_FILENAME : BY_TRACKNO;
+    qsort(out, n, sizeof(int), cmp_view);
+    return n;
+}
+
+/* album list arrays, sized to hold one entry per track or playlist */
+static int *album_tmp = NULL;
+
+static void *xrealloc(void *p, size_t n) {
+    p = realloc(p, n);
+    if (!p) { perror("realloc"); exit(1); }
+    return p;
+}
+
+/* grow the per-track arrays along with the library */
+static void lists_reserve(void) {
+    static int cap = 0;
+    int want = ntracks > npls ? ntracks : npls;
+    if (want <= cap && cap) return;
+    cap = want + want / 8 + 64;
+    view      = xrealloc(view,      (size_t)cap * sizeof *view);
+    queue     = xrealloc(queue,     (size_t)cap * sizeof *queue);
+    albums    = xrealloc(albums,    (size_t)cap * sizeof *albums);
+    album_n   = xrealloc(album_n,   (size_t)cap * sizeof *album_n);
+    alview    = xrealloc(alview,    (size_t)cap * sizeof *alview);
+    album_tmp = xrealloc(album_tmp, (size_t)cap * sizeof *album_tmp);
+}
+
+/* ---- play queue ---- */
+
+/* position of a track within the play queue, or -1 if not queued */
+static int queue_pos(int track) {
+    for (int i = 0; i < nqueue; i++)
+        if (queue[i] == track) return i;
+    return -1;
+}
+
+/* fill the queue from queue_src; files that aren't there are skipped. With
+ * shuffle on, the current track goes first so every other one follows it. */
+static void build_queue(void) {
+    lists_reserve();
+    int n = collect(&queue_src, queue);
+    nqueue = 0;
+    for (int i = 0; i < n; i++)
+        if (!(tracks[queue[i]].flags & TF_GONE)) queue[nqueue++] = queue[i];
+    if (!shuffle) return;
+    for (int i = nqueue - 1; i > 0; i--) {               /* Fisher-Yates */
+        int j = rand() % (i + 1);
+        int tmp = queue[i]; queue[i] = queue[j]; queue[j] = tmp;
+    }
+    int p = queue_pos(q_last);
+    if (p > 0) { int tmp = queue[0]; queue[0] = queue[p]; queue[p] = tmp; }
+}
+
+/* rebuild the visible track list. While nothing plays it is also the queue;
+ * after that the queue only follows searches in the list it came from. */
+static void rebuild_view(void) {
+    lists_reserve();
+    view_src.tab = in_album ? tab : TAB_TRACKS;
+    view_src.in = in_album;
+    snprintf(view_src.key, sizeof view_src.key, "%s", in_album && cur_album ? cur_album : "");
+    memcpy(view_src.query, query, sizeof query);
+    nview = collect(&view_src, view);
     if (sel >= nview) sel = nview ? nview - 1 : 0;
     if (sel < 0) sel = 0;
-    build_queue();   /* the visible list is the play queue */
+
+    int same = queue_src.tab == view_src.tab && queue_src.in == view_src.in && !strcmp(queue_src.key, view_src.key);
+    if (cur >= 0 && !same) return;
+    if (same && shuffle && nqueue && !strcmp(queue_src.query, query)) return;   /* don't deal again */
+    queue_src = view_src;
+    build_queue();
 }
 
-/* build the distinct browse list (albums or artists), sorted, with counts */
+/* the distinct names in the current browse tab, sorted, with counts */
 static int cmp_group_idx(const void *a, const void *b) {
-    return strcasecmp(browse_key(&tracks[*(const int *)a]),
-                      browse_key(&tracks[*(const int *)b]));
+    return strcasecmp(browse_key(&tracks[*(const int *)a], tab),
+                      browse_key(&tracks[*(const int *)b], tab));
 }
 static void build_albums(void) {
-    static int *tmp = NULL;
-    if (!albums) {
-        albums  = xmalloc((ntracks ? ntracks : 1) * sizeof(char *));
-        album_n = xmalloc((ntracks ? ntracks : 1) * sizeof(int));
-        alview  = xmalloc((ntracks ? ntracks : 1) * sizeof(int));
-        tmp     = xmalloc((ntracks ? ntracks : 1) * sizeof(int));
-    }
-    for (int i = 0; i < ntracks; i++) tmp[i] = i;
-    qsort(tmp, ntracks, sizeof(int), cmp_group_idx);
+    lists_reserve();
     nalbums = 0;
-    for (int k = 0; k < ntracks; k++) {
-        const char *g = browse_key(&tracks[tmp[k]]);
+    if (tab == TAB_PLAYLISTS) {
+        for (; nalbums < npls; nalbums++) { albums[nalbums] = pls[nalbums].name; album_n[nalbums] = pls[nalbums].n; }
+        return;
+    }
+    int n = 0;
+    for (int i = 0; i < ntracks; i++) if (in_library(&tracks[i])) album_tmp[n++] = i;
+    qsort(album_tmp, n, sizeof(int), cmp_group_idx);
+    for (int k = 0; k < n; k++) {
+        const char *g = browse_key(&tracks[album_tmp[k]], tab);
         if (nalbums == 0 || strcasecmp(g, albums[nalbums - 1]) != 0) {
             albums[nalbums] = (char *)g; album_n[nalbums] = 1; nalbums++;
         } else album_n[nalbums - 1]++;
@@ -2239,14 +2545,17 @@ static void apply_query(void) {
 
 static void clear_query(void) { qlen = 0; query[0] = '\0'; }
 
+static int select_in_view(int track);
+
 /* switch to a tab, resetting drill-down and any active search */
 static void switch_tab(int t) {
     if (t != TAB_SCOPE) scope_stop();        /* the decoder only runs while it's watched */
     tab = t; in_album = 0;
     free(cur_album); cur_album = NULL;
     searching = 0; clear_query();
-    if (tab == TAB_TRACKS) rebuild_view();
-    else if (tab == TAB_SETTINGS) { setsel = 0; editing = 0; kb_open = 0; kb_capture = 0; set_msg = ""; settings_rows(); }
+    notice_until = 0;                        /* don't cover the title of the new page */
+    if (tab == TAB_TRACKS) { rebuild_view(); if (cur >= 0) select_in_view(cur); }
+    else if (tab == TAB_SETTINGS) { setsel = 0; editing = 0; kb_open = 0; mf_open = 0; kb_capture = 0; set_msg = ""; settings_rows(); }
     else if (tab == TAB_SCOPE) { /* nothing to build: scope_pump() starts the decoder */ }
     else { build_albums(); rebuild_albums_view(); alsel = 0; }
 }
@@ -2272,40 +2581,120 @@ static void open_album(int ai) {
     free(cur_album);
     cur_album = xstrdup(albums[ai]);   /* any length: no truncation */
     searching = 0; clear_query(); sel = 0;
+    notice_until = 0;
     rebuild_view();
+}
+
+/* highlight the entry called `name` in the album list, if it is there */
+static void select_album(const char *name) {
+    for (int i = 0; i < nalview; i++)
+        if (!strcasecmp(albums[alview[i]], name)) { alsel = i; return; }
 }
 
 /* return from an opened album back to the album list */
 static void back_to_albums(void) {
+    char *was = cur_album;
     in_album = 0;
-    free(cur_album); cur_album = NULL;
+    cur_album = NULL;
     searching = 0; clear_query();
     build_albums(); rebuild_albums_view();
+    if (was) select_album(was);
+    free(was);
 }
 
 /* move the highlight to a given track index, if it's in the current view */
-static void select_in_view(int track) {
+static int select_in_view(int track) {
     for (int i = 0; i < nview; i++)
-        if (view[i] == track) { sel = i; return; }
+        if (view[i] == track) { sel = i; return 1; }
+    return 0;
+}
+
+/* The library, tags or playlists changed: redo the lists, keeping the
+ * highlight on the same entry. `members` = tracks came or went, not just tags. */
+static void refresh_lists(int members) {
+    int track = on_track_list() && sel < nview ? view[sel] : -1;
+    char *name = on_album_list() && alsel < nalview ? xstrdup(albums[alview[alsel]]) : NULL;
+    if (tab >= TAB_ALBUMS && tab <= TAB_PLAYLISTS) { build_albums(); rebuild_albums_view(); }
+    if (name) { select_album(name); free(name); }
+    rebuild_view();
+    if (track >= 0) select_in_view(track);
+    if (members || !shuffle) build_queue();
+}
+
+/* play a song the user picked from the visible list: that list is the queue now */
+static void play_selected(void) {
+    if (sel >= nview) return;
+    int track = view[sel];
+    if (tracks[track].flags & TF_GONE) {
+        long mtime = file_mtime(tracks[track].path);
+        if (!mtime) { notice("That file is missing: %s", tracks[track].path); return; }
+        tracks[track].flags &= ~TF_GONE;                  /* the drive is back */
+        tracks[track].mtime = mtime;
+    }
+    double from = cur < 0 && last_pos > 0 && path_eq(tracks[track].path, last_path) ? last_pos : 0;
+    last_pos = 0;                                         /* resuming is offered once */
+    q_last = track;
+    queue_src = view_src;
+    build_queue();
+    play_track(track, from);
+}
+
+/* play, keeping the highlight on the playing song if it was there */
+static void play_and_follow(int track) {
+    int follow = cur < 0 || (sel < nview && view[sel] == cur);
+    play_track(track, 0);
+    if (follow) select_in_view(track);
 }
 
 static void next_track(void) {
-    if (nqueue == 0) return;
-    int p = queue_pos(cur);                 /* -1 if current isn't in the queue */
-    int pos = p + 1;                        /* p<0 -> start at 0 */
-    if (pos >= nqueue) { if (repeat == REP_OFF) { stop_child(); cur = -1; reader_open = 0; return; } pos = 0; }
-    play_track(queue[pos], 0);
-    select_in_view(queue[pos]);
+    if (nupnext) {
+        int track = upnext[0];
+        memmove(upnext, upnext + 1, (size_t)--nupnext * sizeof *upnext);
+        play_and_follow(track);
+        return;
+    }
+    if (nqueue == 0) { if (cur >= 0) { stop_child(); cur = -1; reader_open = 0; } return; }
+    int pos = queue_pos(q_last) + 1;        /* not in the queue: start at 0 */
+    if (pos >= nqueue) {
+        if (repeat == REP_OFF) { stop_child(); cur = -1; q_last = -1; reader_open = 0; return; }
+        pos = 0;
+    }
+    q_last = queue[pos];
+    play_and_follow(q_last);
 }
 
 static void prev_track(void) {
-    if (nqueue == 0) return;
     if (elapsed() > 3) { play_track(cur, 0); return; }
-    int p = queue_pos(cur);
-    int pos = (p > 0) ? p - 1 : (repeat != REP_OFF ? nqueue - 1 : 0);
-    play_track(queue[pos], 0);
-    select_in_view(queue[pos]);
+    if (nqueue == 0) return;
+    int pos = queue_pos(q_last);
+    if (cur < 0 || cur == q_last || pos < 0)              /* else: back from an "up next" song */
+        pos = pos > 0 ? pos - 1 : (repeat != REP_OFF ? nqueue - 1 : 0);
+    q_last = queue[pos];
+    play_and_follow(q_last);
 }
+
+/* "play this next": pressing it again takes the song back out */
+static void toggle_upnext(int track) {
+    char name[1024];
+    const char *title = disp_title(&tracks[track], name, sizeof name);
+    for (int i = 0; i < nupnext; i++) {
+        if (upnext[i] != track) continue;
+        nupnext--;
+        memmove(upnext + i, upnext + i + 1, (size_t)(nupnext - i) * sizeof *upnext);
+        notice("No longer up next: %s", title);
+        return;
+    }
+    if (tracks[track].flags & TF_GONE) { notice("That file is missing: %s", tracks[track].path); return; }
+    if (nupnext == MAX_UPNEXT) { notice("Up next is full"); return; }
+    upnext[nupnext++] = track;
+    notice("Up next (%d): %s", nupnext, title);
+}
+
+/* s: shuffle on/off. The queue is dealt again around the playing song. */
+static void toggle_shuffle(void) { shuffle = !shuffle; build_queue(); save_settings(); }
+static void cycle_repeat(void)   { repeat = (repeat + 1) % 3; save_settings(); }
+
+#include "library.h"
 
 #ifdef _WIN32
 enum { MEDIA_PLAY = 1, MEDIA_PAUSE, MEDIA_NEXT, MEDIA_PREVIOUS };
@@ -3081,7 +3470,7 @@ static void flush_line(Delta *del, int row, const char *line) {
     shadow_hash[row] = h;
 }
 
-static int delete_target = -1, delete_failed;
+static int delete_target = -1;
 
 static int trash_audio(const char *path) {
 #ifdef _WIN32
@@ -3117,33 +3506,55 @@ static void delete_selected(int index) {
     if (index < 0 || index >= ntracks) return;
     char absolute[PATH_MAX];
     const char *path = abs_path(tracks[index].path,absolute);
-    if (!path) { delete_failed = 1; return; }
+    if (!path) { notice("Could not move the song to Trash"); return; }
     int was_current = index==cur, was_paused = paused;
     double pos = was_current ? elapsed() : 0;
     if (was_current) stop_child();
     if (!trash_audio(path)) {
         if (was_current) { play_track(index,pos); if (was_paused) toggle_pause(); }
-        delete_failed = 1;
+        notice("Could not move the song to Trash");
         return;
     }
-    for (int i=0;i<ncache;i++) if (!strcmp(cache[i].path,path)) {
-        free(cache[i].path);
-        free(cache[i].title);
-        free(cache[i].artist);
-        free(cache[i].album);
-        cache[i] = cache[--ncache];
-        break;
-    }
     if (was_current) { cur=-1; paused=reader_open=0; }
-    else if (cur>index) cur--;
-    ntracks--;
-    memmove(tracks+index,tracks+index+1,(size_t)(ntracks-index)*sizeof *tracks);
-    build_albums();
-    rebuild_albums_view();
-    rebuild_view();
+    forget_track(index);
+    refresh_lists(1);
     save_cache();
 }
 
+/* ---- pages and prompts on top of the tabs ---- */
+static int pick_open = 0;                /* choosing the playlist to add pick_tracks[] to */
+static int picksel = 0;                  /* selection there (npls = "New playlist") */
+static int *pick_tracks = NULL, npick = 0;
+static char pick_last[1024] = "";        /* the playlist used last is offered first */
+enum { NAME_NEW = 1, NAME_NEW_PICK, NAME_RENAME };
+static int name_open = 0;                /* typing a playlist name, and what for */
+static char name_buf[128] = "";
+static int name_len = 0;
+static int pl_target = -1;               /* the playlist being renamed or deleted */
+static int pl_confirm = 0;               /* 1 = asking whether to delete it */
+
+/* is the next key text rather than a command? */
+static int typing_text(void) {
+    return searching || import_open || name_open || (tab == TAB_SETTINGS && editing == 2);
+}
+
+/* the help line: "key what" pairs, as many as fit */
+static void help_line(char *line, size_t cap, int cols, ...) {
+    va_list ap;
+    va_start(ap, cols);
+    int o = emit(line, cap, 0, "  "), used = 2;
+    const char *key, *what;
+    while ((key = va_arg(ap, const char *)) && (what = va_arg(ap, const char *))) {
+        if (!*key) continue;                               /* not available right now */
+        int w = 3 + (int)strlen(what);
+        for (const char *p = key; *p; ) { unsigned cp; p += utf8_next(p, &cp); w += char_cells(cp); }
+        if (used + w - 2 > cols) break;
+        o = emit(line, cap, o, DGRAY "%s" GRAY " %s  ", key, what);
+        used += w;
+    }
+    emit(line, cap, o, RESET);
+    va_end(ap);
+}
 
 static void draw(void) {
     int rows, cols;
@@ -3163,8 +3574,10 @@ static void draw(void) {
     int settings = (tab == TAB_SETTINGS);
     int kb = settings && kb_open;
     int scope = (tab == TAB_SCOPE);
-    int asel   = kb ? kbsel : settings ? setsel : scope ? 0 : album_list ? alsel : sel;   /* active selection */
-    int acount = kb ? KB_COUNT : settings ? nset : album_list ? nalview : nview;   /* active list length */
+    int mf = settings && mf_open;
+    int asel   = pick_open ? picksel : kb ? kbsel : mf ? mfsel : settings ? setsel
+               : scope ? 0 : album_list ? alsel : sel;                             /* active selection */
+    int acount = settings ? nset : album_list ? nalview : nview;                   /* active list length */
 
     /* keep the active selection on screen */
     if (asel < scroll_top) scroll_top = asel;
@@ -3172,8 +3585,9 @@ static void draw(void) {
     if (scroll_top < 0) scroll_top = 0;
 
     /* a resize changes geometry: repaint everything in place, no blanking */
-    static int last_rows = -1, last_cols = -1;
-    int full = (rows != last_rows || cols != last_cols || force_full);
+    static int last_rows = -1, last_cols = -1, last_reader = 0;
+    int full = (rows != last_rows || cols != last_cols || force_full || reader_open != last_reader);
+    last_reader = reader_open;
     force_full = 0;
     if (full) { shadow_count = 0; last_rows = rows; last_cols = cols; }
 
@@ -3182,18 +3596,23 @@ static void draw(void) {
     int lo = 0, row = 0;
 
     if (guide_open) {
-        char lyric_key[20], import_key[20], lyric_help[160];
-        snprintf(lyric_help, sizeof lyric_help, "  %s: show lyrics    %s: import an LRC for the selected song",
-                 key_name(kb_key[KB_LYRICS], lyric_key, sizeof lyric_key),
-                 key_name(kb_key[KB_IMPORT], import_key, sizeof import_key));
+        char k1[20], k2[20], k3[20], k4[20], k5[20], lyric_help[160], list_help[160];
+        snprintf(lyric_help, sizeof lyric_help, "  %s: show lyrics, when the song has any    %s: import an LRC for the selected song",
+                 key_name(kb_key[KB_LYRICS], k1, sizeof k1), key_name(kb_key[KB_IMPORT], k2, sizeof k2));
+        snprintf(list_help, sizeof list_help, "  %s: add to a playlist    %s: favorite    %s: play this next",
+                 key_name(kb_key[KB_ADDTO], k3, sizeof k3), key_name(kb_key[KB_FAV], k4, sizeof k4),
+                 key_name(kb_key[KB_PLAYNEXT], k5, sizeof k5));
         const char *guide[] = {
-            "  AQUA GUIDE", "", "  Up / Down: choose a track    Enter: play or pause",
-            "  Tab / Shift-Tab: browse tabs    /: search",
-            "  Left / Right: seek    N / B: next / previous",
-            lyric_help,
-            "  Delete: move the selected song to Trash (confirmation required)",
-            "  Settings: change the music folder and customize keybinds",
-            "", "  Press Enter or Esc to continue. Open this guide again in Settings."
+            "  AQUA GUIDE", "",
+            "  Drag songs, folders or .m3u8 playlists onto this window to add them",
+            "", "  Up / Down: choose a track    Enter: play    Space: pause",
+            "  Left / Right: seek    N / B: next / previous    .: go to the playing song",
+            "  Tab / Shift-Tab: browse tabs    /: search    O: sort    Shift-R: rescan folders",
+            list_help, lyric_help,
+            "  Delete: move the selected song to Trash (asks first)",
+            "  In a playlist    X or Delete: take the song out    Shift-J / Shift-K: move it",
+            "  Settings: more music folders, colors, keybinds",
+            "", "  Press Enter or Esc to continue. ? opens this guide again."
         };
         for (size_t i = 0; i < sizeof guide / sizeof guide[0] && row < rows; i++) {
             char fitted[2048];
@@ -3203,6 +3622,9 @@ static void draw(void) {
         while (row < rows) { line[0] = 0; flush_line(&del, row++, line); }
         goto publish;
     }
+
+    /* the next song's lyrics are still being read: keep the page as it is */
+    if (reader_open && lyric_probe.busy && !full) return;
 
     if (delete_target < 0 && cur >= 0 && lyric_timed && reader_open) {
         if (rows > MAX_FRAME_LINES) rows = MAX_FRAME_LINES;
@@ -3265,20 +3687,47 @@ static void draw(void) {
     }
 
     /* ---- tab bar ---- */
-    const char *t_tracks  = (tab == TAB_TRACKS)  ? INVAQ " Tracks "  RESET : DGRAY " Tracks "  RESET;
-    const char *t_albums  = (tab == TAB_ALBUMS)  ? INVAQ " Albums "  RESET : DGRAY " Albums "  RESET;
-    const char *t_folders = (tab == TAB_FOLDERS) ? INVAQ " Folders " RESET : DGRAY " Folders " RESET;
-    const char *t_artists = (tab == TAB_ARTISTS) ? INVAQ " Artists " RESET : DGRAY " Artists " RESET;
-    const char *t_scope   = !scope_on ? ""                              /* experimental, off: no tab */
-                          : scope    ? INVAQ " Scope "   RESET : DGRAY " Scope "   RESET;
-    const char *t_settings = settings            ? INVAQ " Settings " RESET : DGRAY " Settings " RESET;
-    lo = emit(line, sizeof line, 0,
-        AQUA_B "  \xE2\x99\xAC AQUA  " RESET "%s%s%s%s%s%s",
-        t_tracks, t_albums, t_folders, t_artists, t_scope, t_settings);
+    static const char *const tab_names[TAB_COUNT] = {
+        " Tracks ", " Albums ", " Folders ", " Artists ", " Playlists ", " Scope ", " Settings "
+    };
+    int wide = 0, from = 0;
+    for (int i = 0; i < TAB_COUNT; i++) if (i != TAB_SCOPE || scope_on) wide += (int)strlen(tab_names[i]);
+    lo = 0;
+    line[0] = '\0';
+    if (wide + 10 <= cols) lo = emit(line, sizeof line, 0, AQUA_B "  \xE2\x99\xAC AQUA  " RESET);   /* the tabs matter more */
+    /* a narrow window: leave out tabs on the left until the current one fits */
+    for (int upto = 0, i = 0; i <= tab; i++) {
+        if (i != TAB_SCOPE || scope_on) upto += (int)strlen(tab_names[i]);
+        while (i == tab && upto > cols && from < tab) {
+            if (from != TAB_SCOPE || scope_on) upto -= (int)strlen(tab_names[from]);
+            from++;
+        }
+    }
+    for (int i = from, used = 0; i < TAB_COUNT; i++) {
+        if (i == TAB_SCOPE && !scope_on) continue;        /* experimental, off: no tab */
+        used += (int)strlen(tab_names[i]);
+        if (used > cols) break;
+        lo = emit(line, sizeof line, lo, "%s%s" RESET, i == tab ? INVAQ : DGRAY, tab_names[i]);
+    }
     flush_line(&del, row++, line);
 
     /* ---- breadcrumb / search line ---- */
-    if (settings && kb_open)
+    if (name_open)
+        lo = emit(line, sizeof line, 0,
+            "  " DGRAY "%s: " WHITE "%s" AQUA "\xE2\x96\x88" RESET,
+            name_open == NAME_RENAME ? "Rename playlist" : "New playlist name", name_buf);
+    else if (pl_confirm) {
+        char fit[600];
+        lo = emit(line, sizeof line, 0, "  Delete the playlist %s? Its songs are kept.  Y / Esc",
+                  visual_text(pls[pl_target].name, fit, sizeof fit));
+    } else if (pick_open) {
+        char name[1024], fit[1100];
+        const char *what = npick == 1 ? disp_title(&tracks[pick_tracks[0]], name, sizeof name) : "";
+        if (npick == 1) lo = emit(line, sizeof line, 0, "  " DGRAY "Add " AQUA "%s" DGRAY " to a playlist" RESET,
+                                  visual_text(what, fit, sizeof fit));
+        else            lo = emit(line, sizeof line, 0, "  " DGRAY "Add " AQUA "%d songs" DGRAY " to a playlist" RESET, npick);
+    }
+    else if (settings && kb_open)
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "Settings \xE2\x96\xB8 " AQUA "Keybinds" DGRAY "   %s" RESET,
             kb_capture ? "press a key (esc cancels)" : "Enter: change   Backspace: reset   Esc: back");
@@ -3290,9 +3739,18 @@ static void draw(void) {
         int room = cols - 20;
         if (room < 10) room = 10;
         lo = emit(line, sizeof line, 0,
-            "  " DGRAY "Music folder: " WHITE "%s" AQUA "\xE2\x96\x88" RESET,
+            "  " DGRAY "Add folder:   " WHITE "%s" AQUA "\xE2\x96\x88" RESET,
             plen > room ? pbuf + plen - room : pbuf);
     }
+    else if (now_sec() < notice_until && !searching && !editing && !import_open && delete_target < 0) {
+        char fit[2048], shown[1024];
+        lo = emit(line, sizeof line, 0, "  " AQUA "%s" RESET,
+                  fit_text(visual_text(notice_text, shown, sizeof shown), fit, sizeof fit, cols > 4 ? cols - 3 : 1));
+    }
+    else if (mf)
+        lo = emit(line, sizeof line, 0,
+            "  " DGRAY "Settings \xE2\x96\xB8 " AQUA "Music folders" DGRAY "%s" RESET,
+            folders_override ? "   this run plays the folder it was started on" : "");
     else if (settings && editing)
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "%s code: " WHITE "%s" AQUA "\xE2\x96\x88" RESET
@@ -3328,18 +3786,18 @@ static void draw(void) {
     else if (album_list)
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "%d %s" RESET,
-            nalbums, tab == TAB_ARTISTS ? "artists" : tab == TAB_FOLDERS ? "folders" : "albums");
+            nalbums, tab == TAB_ARTISTS ? "artists" : tab == TAB_FOLDERS ? "folders"
+                   : tab == TAB_PLAYLISTS ? (nalbums == 1 ? "playlist" : "playlists") : "albums");
     else
         lo = emit(line, sizeof line, 0,
-            "  " DGRAY "%d tracks" RESET, ntracks);
-    if (!album_list && !scope && !settings && nview && !searching) {
+            "  " DGRAY "%d tracks%s%s" RESET, nview, track_sort ? "   by " : "", track_sort ? sort_names[track_sort] : "");
+    if (on_track_list() && nview && !searching && !pick_open && !name_open) {
         if (delete_target >= 0) {
             char name[1024], fit[1024];
             const char *file = track_name(&tracks[delete_target],name,sizeof name);
             emit(line,sizeof line,0,"  Trash %s?  Y / Esc",fit_text(file,fit,sizeof fit,cols>22 ? cols-22 : 1));
-        } else if (delete_failed) emit(line,sizeof line,0,"  Could not move the song to Trash. Press a key.");
-        else if (import_open) emit(line,sizeof line,0,"  LRC path: %s", import_path);
-        else if (*import_msg) emit(line,sizeof line,0,"  %s", import_msg);
+        } else if (import_open)
+            emit(line,sizeof line,0,"  " DGRAY "LRC file (type, paste or drop it): " WHITE "%s" AQUA "\xE2\x96\x88" RESET, import_path);
     }
     flush_line(&del, row++, line);
 
@@ -3348,6 +3806,35 @@ static void draw(void) {
     if (scope_live) scope_render(cols, list_h);
     for (int i = 0; i < list_h; i++) {
         int r = scroll_top + i;
+        if (pick_open || mf) {                   /* ---- playlist chooser, music folders ---- */
+            int n = pick_open ? npls : nfolders, on = r == asel;
+            char left[PATH_MAX], fit[2048], right[24] = "";
+            line[0] = '\0';
+            if (r < n && pick_open) {
+                visual_text(pls[r].name, left, sizeof left);
+                snprintf(right, sizeof right, "%d \xE2\x99\xAA", pls[r].n);
+            } else if (r < n) {
+                const MusicFolder *f = &folders[r];
+                int room = cols - 16, pl = (int)strlen(f->path);
+                const char *shown = f->path + (pl > room && room > 0 ? pl - room : 0);   /* the end says which one */
+                while (((unsigned char)*shown & 0xC0) == 0x80) shown++;
+                visual_text(shown, left, sizeof left);
+                if (!f->loaded)      snprintf(right, sizeof right, "not used");
+                else if (f->missing) snprintf(right, sizeof right, "not found");
+                else                 snprintf(right, sizeof right, "%d \xE2\x99\xAA", f->count);
+            } else if (r == n)
+                snprintf(left, sizeof left, "%s", pick_open ? "+ New playlist" : "+ Add a folder");
+            else if (mf && r == n + 2)
+                emit(line, sizeof line, 0, "  " DGRAY "You can also drag a folder onto this window at any time" RESET);
+            if (r <= n) {
+                int nw = cols - 14;
+                if (nw < 8) nw = 8;
+                emit(line, sizeof line, 0, on ? INVAQ " %s %*s " RESET : " " WHITE "%s" RESET " " DGRAY "%*s " RESET,
+                     fit_text(left, fit, sizeof fit, nw), strstr(right, "\xE2") ? 11 : 9, right);
+            }
+            flush_line(&del, row++, line);
+            continue;
+        }
         if (scope) {                             /* ---- oscilloscope row ---- */
             lo = 0;
             line[0] = '\0';
@@ -3437,9 +3924,16 @@ static void draw(void) {
                 else if (id == SET_KEYBINDS)  val = "edit";
                 else if (id == SET_GUIDE)     val = "open";
                 if (id == SET_MUSIC) {               /* a path gets the rest of the line */
-                    int room = cols - 19, pl = (int)strlen(lib_dir);
+                    char many[32], shown[PATH_MAX];
+                    int room = cols - 20, used = 0, at = 0;
+                    for (int d = 0; d < nfolders; d++) if (folders[d].loaded) { used++; at = d; }
+                    snprintf(many, sizeof many, "%d folders", used);
+                    const char *text = used == 1 ? folders[at].path : many;
+                    int pl = (int)strlen(text);
                     if (room < 8) room = 8;
-                    const char *shown = pl > room ? lib_dir + pl - room : lib_dir;
+                    if (pl > room) { text += pl - room; while (((unsigned char)*text & 0xC0) == 0x80) text++; }
+                    visual_text(text, shown, sizeof shown);
+                    for (const char *c = shown; *c; c++) room += ((unsigned char)*c & 0xC0) == 0x80;   /* %*s counts bytes */
                     if (r == setsel)
                         lo = emit(line, sizeof line, 0,
                             INVAQ " %-13s %*s " RESET, set_names[id], room, shown);
@@ -3473,8 +3967,6 @@ static void draw(void) {
             else if (r == nset + 4 && scope_on)
                 lo = emit(line, sizeof line, 0,
                     "  " DGRAY "Scope X color: the wave, the left channel, the X-Y beam.  Y color: the right channel, the X-Y tail.  default = accent" RESET);
-            else if (r == nset + 5 && *startup_note)
-                lo = emit(line, sizeof line, 0, "  " GRAY "%s" RESET, startup_note);
             else {
                 lo = 0;
                 line[0] = '\0';
@@ -3487,9 +3979,12 @@ static void draw(void) {
                 lo = emit(line, sizeof line, 0,
                     "  " DGRAY "%s" RESET,
                     query[0] ? "No matches." :
-                    (album_list ? (tab == TAB_ARTISTS ? "No artists." :
-                                   tab == TAB_FOLDERS ? "No folders." : "No albums.")
-                                : "No tracks."));
+                    album_list ? (tab == TAB_ARTISTS ? "No artists." :
+                                  tab == TAB_FOLDERS ? "No folders." :
+                                  tab == TAB_PLAYLISTS ? "No playlists yet. Press c to create one, or a on any song."
+                                                       : "No albums.")
+                    : tab == TAB_PLAYLISTS ? "This playlist is empty. Drop songs here, or press a on a song in any other tab."
+                                           : "No music here yet. Drag songs or a folder onto this window to add them.");
             else {
                 lo = 0;
                 line[0] = '\0';
@@ -3525,32 +4020,43 @@ static void draw(void) {
         /* ---- track row ---- */
         int idx = view[r];
         Track *t = &tracks[idx];
+        int gone = t->flags & TF_GONE;
         char dbuf[16];
-        fmt_time(t->dur, dbuf, sizeof dbuf);
+        if (gone) snprintf(dbuf, sizeof dbuf, "gone");
+        else      fmt_time(t->dur, dbuf, sizeof dbuf);
+        const char *fav = t->flags & TF_FAV ? "\xE2\x99\xA5" : " ";
 
         char num[16];
         if (t->trackno > 0) snprintf(num, sizeof num, "%2d", t->trackno);
         else                snprintf(num, sizeof num, "  ");
 
         const char *marker = (idx == cur) ? (paused ? "\xE2\x9D\x9A " : "\xE2\x96\xB6 ") : "  ";
-        int name_w = cols - 16;
+        /* the artist gets a column of its own when there is room for one */
+        int artist_w = cols >= 72 && !(in_album && tab == TAB_ARTISTS) ? (cols - 16) * 3 / 10 : 0;
+        int name_w = cols - 16 - artist_w;
         if (name_w < 8) name_w = 8;
         char nbuf[1024];
         const char *title = disp_title(t, nbuf, sizeof nbuf);
         char title_text[1024];
         title = visual_text(title, title_text, sizeof title_text);
         char fitted_title[2048];
-        title = fit_text(title, fitted_title, sizeof fitted_title, name_w);
+        title = fit_text(title, fitted_title, sizeof fitted_title, name_w - (artist_w ? 2 : 0));
+        char artist_text[1024], fitted_artist[2048] = "";
+        if (artist_w) {
+            fitted_artist[0] = fitted_artist[1] = ' ';
+            fit_text(visual_text(t->artist ? t->artist : "", artist_text, sizeof artist_text),
+                     fitted_artist + 2, sizeof fitted_artist - 2, artist_w);
+        }
 
         if (r == sel)
             lo = emit(line, sizeof line, 0,
-                INVAQ " %s%s %s %5s " RESET,
-                marker, num, title, dbuf);
+                INVAQ " %s%s %s%s %5s %s " RESET,
+                marker, num, title, fitted_artist, dbuf, fav);
         else {
-            const char *col = (idx == cur) ? AQUA : WHITE;
+            const char *col = (idx == cur) ? AQUA : gone ? DGRAY : WHITE;
             lo = emit(line, sizeof line, 0,
-                " %s%s" DGRAY "%s " RESET "%s%s" RESET " " DGRAY "%5s" RESET,
-                col, marker, num, col, title, dbuf);
+                " %s%s" DGRAY "%s " RESET "%s%s" RESET GRAY "%s" RESET " " DGRAY "%5s " AQUA "%s" RESET,
+                col, marker, num, col, title, fitted_artist, dbuf, fav);
         }
         flush_line(&del, row++, line);
     }
@@ -3561,10 +4067,12 @@ static void draw(void) {
     emit(line, sizeof line, lo, RESET);
     flush_line(&del, row++, line);
 
-    emit(line, sizeof line, 0, "  %sShuffle: %s" RESET "   %sRepeat: %s" RESET "   " GRAY "Volume: %d%%" RESET,
+    char next_up[32] = "";
+    if (nupnext) snprintf(next_up, sizeof next_up, "   Up next: %d", nupnext);
+    emit(line, sizeof line, 0, "  %sShuffle: %s" RESET "   %sRepeat: %s" RESET "   " GRAY "Volume: %d%%" AQUA "%s" RESET,
          shuffle ? AQUA : GRAY, shuffle ? "on" : "off",
          repeat != REP_OFF ? AQUA : GRAY,
-         repeat == REP_ONE ? "one" : repeat == REP_ALL ? "all" : "off", volume);
+         repeat == REP_ONE ? "one" : repeat == REP_ALL ? "all" : "off", volume, next_up);
     flush_line(&del, row++, line);
 
     if (cur >= 0) {
@@ -3634,8 +4142,20 @@ static void draw(void) {
         flush_line(&del, row++, line);
     }
 
-    /* help line */
-    if (settings && kb_open)
+    /* help line: only what works right now. Lyrics are offered when the
+     * playing song has some, and not otherwise. */
+    char kl[20], ka[20], kf[20];
+    const char *lyr = has_lyrics() ? key_name(kb_key[KB_LYRICS], kl, sizeof kl) : "";
+    const char *add = key_name(kb_key[KB_ADDTO], ka, sizeof ka), *favk = key_name(kb_key[KB_FAV], kf, sizeof kf);
+#define UPDOWN "\xE2\x86\x91\xE2\x86\x93"
+#define ENTER  "\xE2\x86\xB5"
+    if (name_open)
+        help_line(line, sizeof line, cols, ENTER, name_open == NAME_RENAME ? "rename" : "create", "esc", "cancel", NULL);
+    else if (pick_open)
+        help_line(line, sizeof line, cols, UPDOWN, "move", ENTER, "add", "c", "new playlist", "esc", "cancel", NULL);
+    else if (mf && !editing)
+        help_line(line, sizeof line, cols, UPDOWN, "move", "a", "add a folder", "x", "remove from library", "esc", "back", NULL);
+    else if (settings && kb_open)
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "\xE2\x86\x91\xE2\x86\x93" GRAY " move  " DGRAY "\xE2\x86\xB5" GRAY " change key  "
             DGRAY "Backspace" GRAY " reset  " DGRAY "Esc" GRAY " back" RESET);
@@ -3645,8 +4165,8 @@ static void draw(void) {
             DGRAY "esc" GRAY " cancel" RESET);
     else if (settings && editing == 2)
         lo = emit(line, sizeof line, 0,
-            "  " DGRAY "type or paste a folder path   " DGRAY "\xE2\x86\xB5" GRAY " use it (aqua restarts on it)  "
-            DGRAY "esc" GRAY " cancel  " DGRAY "empty" GRAY " = the folder aqua was started on" RESET);
+            "  " DGRAY "type, paste or drop a folder   " DGRAY "\xE2\x86\xB5" GRAY " add it  "
+            DGRAY "esc" GRAY " cancel" RESET);
     else if (settings && editing)
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "type a color code   " DGRAY "\xE2\x86\xB5" GRAY " apply  "
@@ -3666,17 +4186,18 @@ static void draw(void) {
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "type to filter   " DGRAY "\xE2\x86\xB5" GRAY " keep  "
             DGRAY "esc" GRAY " clear  " DGRAY "\xE2\x86\x91\xE2\x86\x93" GRAY " move" RESET);
-    else if (on_album_list())
-        lo = emit(line, sizeof line, 0,
-            "  " DGRAY "\xE2\x86\x91\xE2\x86\x93" GRAY " move  " DGRAY "\xE2\x86\xB5" GRAY " open  "
-            DGRAY "\xE2\x87\xA5" GRAY " tabs  " DGRAY "/" GRAY " search  " DGRAY "q" GRAY " quit" RESET);
-    else {
-        char bindbuf[20];
-        lo = emit(line, sizeof line, 0,
-            "  " DGRAY "Up/Down" GRAY " move   " DGRAY "Enter" GRAY " play   "
-            DGRAY "Tab" GRAY " tabs   " DGRAY "%s" GRAY " lyrics   "
-            DGRAY "Settings" GRAY " guide" RESET, key_name(kb_key[KB_LYRICS], bindbuf, sizeof bindbuf));
-    }
+    else if (album_list && tab == TAB_PLAYLISTS)
+        help_line(line, sizeof line, cols, ENTER, "open", "c", "create", "e", "rename", "x", "delete",
+                  lyr, "lyrics", "\xE2\x87\xA5", "tabs", "/", "search", "?", "help", "q", "quit", NULL);
+    else if (album_list)
+        help_line(line, sizeof line, cols, ENTER, "open", add, "add to playlist", lyr, "lyrics",
+                  "\xE2\x87\xA5", "tabs", "/", "search", "?", "help", "q", "quit", NULL);
+    else if (tab == TAB_PLAYLISTS)
+        help_line(line, sizeof line, cols, ENTER, "play", "x", "take out", "J/K", "move song", favk, "favorite",
+                  lyr, "lyrics", "esc", "back", "?", "help", "q", "quit", NULL);
+    else
+        help_line(line, sizeof line, cols, ENTER, "play", add, "add to playlist", favk, "favorite", lyr, "lyrics",
+                  "/", "search", "\xE2\x87\xA5", "tabs", "?", "help", "q", "quit", NULL);
     flush_line(&del, row++, line);
 
 publish:
@@ -3694,6 +4215,9 @@ publish:
 }
 
 /* ---- input ---- */
+static char key_utf8[8];                 /* the letter behind KEY_TEXT */
+static char paste_buf[96 * 1024];        /* the text behind KEY_PASTE */
+
 #ifdef _WIN32
 /* Letter keys on the QWERTY row/rows, by hardware scan code, so that the
  * same physical key still works when a non-Latin keyboard layout is active. */
@@ -3743,8 +4267,75 @@ static int key_from_event(const KEY_EVENT_RECORD *ke) {
         ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z')))
         u ^= 0x20;
     if (u > 0 && u < 0x80) return u;
+    if (u >= 0x80 && typing_text()) {        /* a name or a search takes the letter itself */
+        static WCHAR high = 0;               /* first half of an emoji */
+        WCHAR w[3] = { u, 0, 0 };
+        if (u >= 0xD800 && u < 0xDC00) { high = u; return KEY_IGNORE; }
+        if (u >= 0xDC00 && u < 0xE000) { w[0] = high; w[1] = u; }
+        return wide_to_utf8(w, key_utf8, sizeof key_utf8) ? KEY_TEXT : KEY_IGNORE;
+    }
     if (u >= 0x80) return latin_for_scan(ke);
     return -1;
+}
+
+/* the character an event types, or 0. Characters the keyboard layout lacks
+ * are pasted as Alt+numpad: the character comes with the release of Alt. */
+static WCHAR event_char(const INPUT_RECORD *ir) {
+    if (ir->EventType != KEY_EVENT) return 0;
+    const KEY_EVENT_RECORD *ke = &ir->Event.KeyEvent;
+    return ke->bKeyDown || ke->wVirtualKeyCode == VK_MENU ? ke->uChar.UnicodeChar : 0;
+}
+
+/* Does typed text begin like the path of a dropped file ("C:\, C:\, \\nas,
+ * file://)? 1 = yes, 0 = no, -1 = can't tell from so few characters. */
+static int path_start(const WCHAR *s, int n) {
+    static const WCHAR uri[] = L"file://";
+    if (n && (*s == L'"' || *s == L'\'')) { s++; n--; }
+    if (n < 1) return -1;
+    if (*s == L'\\') return n < 2 ? -1 : s[1] == L'\\';
+    int i = 0;
+    while (i < n && i < 7 && s[i] == uri[i]) i++;
+    if (i == 7) return 1;
+    if (i == n) return -1;
+    if (!((*s >= L'A' && *s <= L'Z') || (*s >= L'a' && *s <= L'z'))) return 0;
+    if (n < 2) return -1;
+    if (s[1] != L':') return 0;
+    return n < 3 ? -1 : s[2] == L'\\' || s[2] == L'/';
+}
+
+/* A file dropped on the window is typed into it by the terminal, all at once.
+ * `first` has just been read: if it and what is already waiting behind it
+ * start a path, take the whole text into paste_buf. */
+static int read_drop(WCHAR first) {
+    INPUT_RECORD ir[64];
+    WCHAR head[8];
+    DWORD n;
+    int got, is;
+    /* only something that starts like a drop is worth waiting a moment for */
+    int patience = first == L'"' || first == L'\'' || first == L'\\' || (first >= L'A' && first <= L'Z') ? 4 : 0;
+    for (;;) {
+        head[0] = first; got = 1;
+        if (!PeekConsoleInputW(hIn, ir, 64, &n)) n = 0;
+        for (DWORD i = 0; i < n && got < 8; i++) if (event_char(&ir[i])) head[got++] = event_char(&ir[i]);
+        is = path_start(head, got);
+        if (is >= 0 || patience-- <= 0) break;
+        Sleep(5);
+    }
+    if (is != 1) return 0;
+
+    static WCHAR text[32 * 1024];
+    int len = 0;
+    text[len++] = first;
+    while (WaitForSingleObject(hIn, 60) == WAIT_OBJECT_0) {      /* a pause ends the drop */
+        if (!ReadConsoleInputW(hIn, ir, 64, &n) || !n) break;
+        for (DWORD i = 0; i < n; i++) {
+            WCHAR c = event_char(&ir[i]);
+            int times = c && ir[i].Event.KeyEvent.wRepeatCount > 1 ? ir[i].Event.KeyEvent.wRepeatCount : 1;
+            while (c && times-- && len < (int)_countof(text) - 1) text[len++] = c;
+        }
+    }
+    text[len] = 0;
+    return wide_to_utf8(text, paste_buf, sizeof paste_buf);
 }
 
 static int read_key(void) {
@@ -3754,14 +4345,17 @@ static int read_key(void) {
         ReadConsoleInputW(hIn, &ir, 1, &n);
         if (reader_open && ir.EventType == MOUSE_EVENT && ir.Event.MouseEvent.dwEventFlags == MOUSE_WHEELED)
             return (SHORT)HIWORD(ir.Event.MouseEvent.dwButtonState) > 0 ? KEY_UP : KEY_DOWN;
-        if (ir.EventType != KEY_EVENT || !ir.Event.KeyEvent.bKeyDown) continue;
+        WCHAR c = event_char(&ir);
+        if (c && read_drop(c)) return KEY_PASTE;
+        if (ir.EventType != KEY_EVENT || (!ir.Event.KeyEvent.bKeyDown && !c)) continue;
         return key_from_event(&ir.Event.KeyEvent);
     }
     return -1;
 }
 
 /* wait up to ms for a key; 1 = one is ready. The console input handle is
- * waitable, so a key wakes the loop at once instead of after a sleep. */
+ * waitable, so a key wakes the loop at once instead of after a sleep. So does
+ * the end of the playing song, which keeps the gap to the next one short. */
 static int wait_key(int ms) {
     static int mouse_enabled = 0;
     int want_mouse = (cur >= 0 && reader_open);
@@ -3774,7 +4368,8 @@ static int wait_key(int ms) {
         }
         mouse_enabled = want_mouse;
     }
-    DWORD status = WaitForSingleObject(hIn,(DWORD)ms);
+    HANDLE wait[2] = { hIn, child_h };
+    DWORD status = WaitForMultipleObjects(child_h ? 2 : 1, wait, FALSE, (DWORD)ms);
     if (status == WAIT_FAILED) Sleep((DWORD)ms);
     return status == WAIT_OBJECT_0;
 }
@@ -3782,6 +4377,26 @@ static int wait_key(int ms) {
 static int read_byte(void) {
     unsigned char c;
     return (read(STDIN_FILENO, &c, 1) == 1) ? c : -1;
+}
+
+static int wait_key(int ms);
+
+/* the text between ESC[200~ and ESC[201~ */
+static int read_paste(void) {
+    static const char end[] = "\033[201~";
+    size_t n = 0, e = sizeof end - 1;
+    for (;;) {
+        int c = read_byte();
+        if (c < 0) {
+            if (wait_key(300)) c = read_byte();
+            if (c < 0) break;                        /* the terminal never finished it */
+        }
+        if (n + 1 < sizeof paste_buf) paste_buf[n++] = (char)c;
+        else { memmove(paste_buf, paste_buf + 1, n - 1); paste_buf[n - 1] = (char)c; }   /* absurdly long */
+        if (n >= e && !memcmp(paste_buf + n - e, end, e)) { n -= e; break; }
+    }
+    paste_buf[n] = '\0';
+    return KEY_PASTE;
 }
 
 /* Read one key: a single byte, a lone Esc, or a decoded CSI/SS3 sequence.
@@ -3831,6 +4446,7 @@ static int read_key(void) {
                     case 3: return KEY_DELETE;
                     case 5: return KEY_PGUP;
                     case 6: return KEY_PGDN;
+                    case 200: return read_paste();
                     default:  return KEY_IGNORE;   /* Ins, Del, F-keys */
                 }
             default: return KEY_IGNORE;            /* mouse, modifiers, ... */
@@ -3850,124 +4466,597 @@ static int wait_key(int ms) {
 }
 #endif
 
-int main(int argc, char **argv) {
+/* ---- what the keys do ---- */
+
+/* edit a line of text; returns 1 if it changed. `path` fields take dropped
+ * files without the quotes a terminal puts around them. */
+static int text_edit(char *buf, int cap, int *len, int k, int path) {
+    char one[8];
+    const char *add = NULL;
+    if (k == 127 || k == 8) {
+        if (!*len) return 0;
+        do --*len; while (*len && ((unsigned char)buf[*len] & 0xC0) == 0x80);   /* a whole character */
+        buf[*len] = '\0';
+        return 1;
+    }
+    if (k == KEY_TEXT) add = key_utf8;
+    else if (k == KEY_PASTE) {
+        static char clean[PATH_MAX];
+        if (path) drop_plain(paste_buf, clean, sizeof clean);
+        else {
+            snprintf(clean, sizeof clean, "%.4000s", paste_buf);
+            for (char *s = clean; *s; s++) if ((unsigned char)*s < 32) *s = ' ';
+        }
+        add = clean;
+    } else if (k >= 32 && k < 256) { one[0] = (char)k; one[1] = '\0'; add = one; }
+    if (!add) return 0;
+    int n = (int)strlen(add);
+    if (n > cap - 1 - *len) return 0;
+    memcpy(buf + *len, add, (size_t)n + 1);
+    *len += n;
+    return 1;
+}
+
+static void pick_start(int *list, int n) {       /* takes over `list` */
+    free(pick_tracks);
+    pick_tracks = list;
+    npick = n;
+    if (!n) return;
+    int last = pl_find(pick_last);
+    pick_open = 1;
+    picksel = last >= 0 ? last : npls ? 0 : npls;
+}
+
+static void pick_finish(int p) {
+    int added = 0;
+    for (int i = 0; i < npick; i++) added += pl_add(&pls[p], pick_tracks[i]);
+    pick_open = 0;
+    snprintf(pick_last, sizeof pick_last, "%s", pls[p].name);
+    if (added) notice("Added %d song%s to %s", added, added == 1 ? "" : "s", pls[p].name);
+    else       notice("Already in %s", pls[p].name);
+    if (added) pl_save(&pls[p]);
+    refresh_lists(1);
+}
+
+static void name_start(int why, const char *text) {
+    name_open = why;
+    snprintf(name_buf, sizeof name_buf, "%s", text);
+    name_len = (int)strlen(name_buf);
+}
+
+static void name_finish(void) {
+    const char *problem = pl_name_problem(name_buf);
+    if (!problem && pl_find(name_buf) >= 0 && !(name_open == NAME_RENAME && pl_find(name_buf) == pl_target))
+        problem = "There already is a playlist with that name";
+    int why = name_open;
+    name_open = 0;
+    if (problem) { notice("%s", problem); return; }
+    int p;
+    if (why == NAME_RENAME) {
+        p = pl_rename(pl_target, name_buf);
+        if (p < 0) { notice("Could not rename the playlist"); return; }
+        notice("Renamed to %s", name_buf);
+    } else {
+        p = pl_get(name_buf);
+        pl_save(&pls[p]);
+        if (why == NAME_NEW_PICK) { pick_finish(p); return; }
+        notice("Created %s. Press %s on a song to add it, or open it and drop files", name_buf,
+               key_name(kb_key[KB_ADDTO], (char[20]){0}, 20));
+    }
+    refresh_lists(1);
+    select_album(name_buf);
+}
+
+static void toggle_favorite(int track) {
+    int p = pl_get(FAVORITES), on = !(tracks[track].flags & TF_FAV);
+    char name[1024];
+    if (on) pl_add(&pls[p], track); else pl_remove(&pls[p], track);
+    notice(on ? "Added to Favorites: %s" : "Removed from Favorites: %s", disp_title(&tracks[track], name, sizeof name));
+    pl_save(&pls[p]);
+    refresh_lists(1);
+}
+
+/* x: out of the open playlist, or a dropped song out of the library */
+static void take_out(int track) {
+    char name[1024];
+    const char *title = disp_title(&tracks[track], name, sizeof name);
+    if (tab == TAB_PLAYLISTS) {
+        int p = pl_find(cur_album);
+        if (p < 0) return;
+        pl_remove(&pls[p], track);
+        notice("Taken out of %s: %s", pls[p].name, title);
+        pl_save(&pls[p]);
+    } else if (tracks[track].flags & TF_FOLDER) {
+        notice("That song is in one of your music folders. Delete moves the file to Trash");
+        return;
+    } else {
+        tracks[track].flags &= ~TF_ADDED;
+        notice("Removed from the library, the file is kept: %s", title);
+        added_save();
+    }
+    refresh_lists(1);
+}
+
+static void move_in_playlist(int dir) {
+    int p = pl_find(cur_album);
+    if (query[0]) { notice("Clear the search first (Esc) to move songs"); return; }
+    if (p < 0 || sel + dir < 0 || sel + dir >= pls[p].n) return;
+    int *it = pls[p].item, tmp = it[sel];
+    it[sel] = it[sel + dir]; it[sel + dir] = tmp;
+    pl_save(&pls[p]);
+    refresh_lists(0);                                /* the highlight moves along */
+}
+
+static void show_lyrics_key(void) {
+    if (has_lyrics()) { reader_open = 1; force_full = 1; }
+    else if (cur < 0) notice("Nothing is playing");
+    else if (lyric_probe.busy) notice("Still looking for this song's lyrics");
+    else notice("This song has no lyrics. Select it and press %s to add an .lrc file",
+                key_name(kb_key[KB_IMPORT], (char[20]){0}, 20));
+}
+
+static void quit_aqua(void) { running = 0; }
+
+/* the keys that mean the same in every tab */
+static void common_key(int k) {
+    switch (k) {
+        case ' ': case 'p':
+            if (cur >= 0) toggle_pause();
+            else if (on_track_list()) play_selected();
+            else next_track();
+            break;
+        case 'n': next_track(); break;
+        case 'b': prev_track(); break;
+        case '-': case '_': set_volume(-vol_step); break;
+        case '+': case '=': set_volume(vol_step); break;
+        case 'r': cycle_repeat(); break;
+        case 's': toggle_shuffle(); break;
+        case 'l': case 'L': show_lyrics_key(); break;
+        case '.':
+            if (cur < 0) notice("Nothing is playing");
+            else if (!on_track_list() || !select_in_view(cur)) {
+                if (in_library(&tracks[cur])) switch_tab(TAB_TRACKS);   /* highlights the playing song */
+                else notice("The playing song isn't in this list");
+            }
+            break;
+        case 'R': library_rescan(); break;
+        case '?': guide_open = 1; break;
+        case '\t': switch_tab(tab_step(1)); break;
+        case KEY_BTAB: switch_tab(tab_step(-1)); break;
+        case '1': case '2': case '3': case '4': case '5': case '6': case '7':
+            tab_jump(k - '1'); break;                /* jump straight to a tab */
+        case 'q': case 3: quit_aqua(); break;        /* Ctrl-C = byte 3 here */
+    }
+}
+
+/* up/down/home/end/page keys on a list of n entries; 1 = it was one of them.
+ * While typing a search the letters are text, not movement. */
+static int move_key(int k, int *at, int n, int letters) {
+    int to = *at;
+    switch (k) {
+        case 'k': if (!letters) return 0; to--; break;
+        case 'j': if (!letters) return 0; to++; break;
+        case 'g': if (!letters) return 0; to = 0; break;
+        case 'G': if (!letters) return 0; to = n - 1; break;
+        case KEY_UP:   to--; break;
+        case KEY_DOWN: to++; break;
+        case KEY_HOME: to = 0; break;
+        case KEY_END:  to = n - 1; break;
+        case KEY_PGUP: to -= page_size; break;
+        case KEY_PGDN: to += page_size; break;
+        default: return 0;
+    }
+    if (to > n - 1) to = n - 1;
+    if (to < 0) to = 0;
+    *at = to;
+    return 1;
+}
+
+static void folders_key(int k) {
+    if (move_key(k, &mfsel, nfolders + 1, 1)) return;
+    switch (k) {
+        case '\r': case '\n': if (mfsel < nfolders) break;       /* fall through */
+        case 'a': editing = 2; plen = 0; pbuf[0] = '\0'; break;
+        case 'x': case KEY_DELETE: case 8: case 127:
+            if (mfsel < nfolders) folder_remove(mfsel);
+            break;
+        case 27: case 'q': case KEY_LEFT: mf_open = 0; break;
+        default: common_key(k);
+    }
+}
+
+static void folder_typed(void) {
+    char path[PATH_MAX];
+    if (!plen) return;
+    snprintf(path, sizeof path, "%s", pbuf);
 #ifndef _WIN32
-    g_argv0 = argv[0];
+    const char *home = getenv("HOME");
+    if (path[0] == '~' && (path[1] == '/' || !path[1]) && home)   /* no shell here to expand ~ */
+        snprintf(path, sizeof path, "%.1000s%.3000s", home, pbuf + 1);
 #endif
+    if (!is_dir(path)) drop_plain(pbuf, path, sizeof path);       /* typed with quotes */
+    int at = folder_add(path);
+    if (at >= 0) mfsel = at;
+}
+
+static void keybinds_key(int k) {
+    if (kb_capture) {
+        if (k == 27) { kb_capture = 0; set_msg = "cancelled"; }
+        else if (k == 3) kb_capture = 0;
+        else if (k > 0 && k != KEY_PASTE && k != KEY_TEXT) {
+            kb_assign(k);
+            kb_capture = 0;
+            save_settings();
+            set_msg = "key updated";
+        }
+        return;
+    }
+    if (move_key(k, &kbsel, KB_COUNT, 1)) return;
+    switch (k) {
+        case '\r': case '\n': kb_capture = 1; set_msg = ""; break;
+        case 127: case 8:
+            kb_key[kbsel] = kb_def[kbsel];
+            save_settings();
+            set_msg = "default restored";
+            break;
+        case 27: case 'q': kb_open = 0; set_msg = ""; break;
+        case 3: quit_aqua(); break;
+    }
+}
+
+static void fade_key(int k) {                        /* typing a fade length in seconds */
+    if (k == 3) quit_aqua();
+    else if (k == 27) editing = 0;
+    else if (k == '\r' || k == '\n') {
+        editing = 0;
+        if (flen == 0) return;                       /* nothing typed: keep the fade */
+        double v = atof(fbuf);
+        if (v < 0) v = 0;
+        if (v > 60) v = 60;
+        if (set_row() == SET_FADEIN) fade_in = v;
+        else                         fade_out = v;
+        save_settings();
+        set_msg = v > 0 ? "fade saved" : "fade off";
+    } else if (k == 127 || k == 8 || (k >= '0' && k <= '9') || k == '.')
+        text_edit(fbuf, sizeof fbuf, &flen, k, 0);
+}
+
+static void color_key(int k) {                       /* typing a colour code (valid codes preview live) */
+    Color *ec = row_color(set_row());
+    if (k == 3) { set_color(ec, eprev); quit_aqua(); }
+    else if (k == 27) { editing = 0; set_color(ec, eprev); }
+    else if (k == '\r' || k == '\n') {
+        editing = 0;
+        if (elen == 0) set_color(ec, eprev);
+        else if (set_color(ec, ebuf)) { save_settings(); set_msg = "color updated"; }
+        else {
+            set_color(ec, eprev);
+            set_msg = "invalid code - use #rrggbb, 0-255 or default";
+        }
+    } else if (k == 127 || k == 8 || (k > 32 && k < 127)) {
+        text_edit(ebuf, sizeof ebuf, &elen, k, 0);
+        if ((ebuf[0] == '#' && elen == 4) || !set_color(ec, ebuf))
+            set_color(ec, eprev);                    /* #rgb shorthand applies on enter only */
+    }
+}
+
+static void settings_key(int k) {
+    if (move_key(k, &setsel, nset, 1)) return;
+    int row = set_row();
+    switch (k) {
+        case '\r': case '\n': case KEY_RIGHT:
+            set_msg = "";
+            if (row == SET_MUSIC) { mf_open = 1; mfsel = 0; }
+            else if (row_color(row)) {
+                editing = 1; elen = 0; ebuf[0] = '\0';
+                snprintf(eprev, sizeof eprev, "%s", row_color(row)->code);
+            } else if (row == SET_KEYBINDS) { kb_open = 1; kbsel = 0; kb_capture = 0; }
+            else if (row == SET_GUIDE) guide_open = 1;
+            else if ((row == SET_FADEIN || row == SET_FADEOUT) && k != KEY_RIGHT) {
+                editing = 3; fbuf[0] = '\0'; flen = 0;           /* type the new length */
+            } else if (row == SET_RESET) { if (k != KEY_RIGHT) settings_reset(); }
+            else setting_step(1);
+            break;
+        case KEY_LEFT: setting_step(-1); break;
+        default: common_key(k);
+    }
+}
+
+static void scope_key(int k) {
+    switch (k) {
+        case 'm': sc_mode = (sc_mode + 1) % 3; save_settings(); break;
+        case KEY_UP: case 'k':   sc_span = cycle_opt(sc_span_opts, 5, sc_span, 1);  save_settings(); break;
+        case KEY_DOWN: case 'j': sc_span = cycle_opt(sc_span_opts, 5, sc_span, -1); save_settings(); break;
+        case KEY_RIGHT: seek(seek_step); break;
+        case KEY_LEFT: seek(-seek_step); break;
+        default: common_key(k);
+    }
+}
+
+static void search_key(int k) {
+    int alist = on_album_list();
+    if (alist ? move_key(k, &alsel, nalview, 0) : move_key(k, &sel, nview, 0)) return;
+    switch (k) {
+        case '\r': case '\n':
+            searching = 0;                           /* keep the filter */
+            if (!alist) play_selected();
+            else if (nalview > 0) open_album(alview[alsel]);
+            break;
+        case 27: searching = 0; clear_query(); apply_query(); break;
+        case 3: quit_aqua(); break;
+        default: if (text_edit(query, sizeof query, &qlen, k, 0)) apply_query();
+    }
+}
+
+static void album_list_key(int k) {
+    if (move_key(k, &alsel, nalview, 1)) return;
+    int at = alsel < nalview ? alview[alsel] : -1, lists = tab == TAB_PLAYLISTS;
+    switch (k) {
+        case '\r': case '\n': case KEY_RIGHT: if (at >= 0) open_album(at); break;
+        case '/': searching = 1; break;
+        case 27: if (query[0]) { clear_query(); rebuild_albums_view(); } break;
+        case 'a':
+            if (at >= 0) {                           /* everything in it */
+                ListSrc s = { .tab = tab, .in = 1 };
+                snprintf(s.key, sizeof s.key, "%s", albums[at]);
+                int *list = xmalloc((size_t)(ntracks + 1) * sizeof *list);
+                pick_start(list, collect(&s, list));
+            }
+            break;
+        case 'c': if (lists) name_start(NAME_NEW, ""); break;
+        case 'e': if (lists && at >= 0) { pl_target = at; name_start(NAME_RENAME, pls[at].name); } break;
+        case 'x': case KEY_DELETE: if (lists && at >= 0) { pl_target = at; pl_confirm = 1; } break;
+        default: common_key(k);
+    }
+}
+
+static void track_list_key(int k) {
+    if (tab == TAB_PLAYLISTS && (k == 'J' || k == 'K')) { move_in_playlist(k == 'J' ? 1 : -1); return; }
+    if (move_key(k, &sel, nview, 1)) return;
+    int track = sel < nview ? view[sel] : -1;
+    switch (k) {
+        case '\r': case '\n': play_selected(); return;
+        case KEY_RIGHT: seek(seek_step); return;
+        case KEY_LEFT: seek(-seek_step); return;
+        case '/': searching = 1; return;
+        case 27:                                     /* esc: clear filter, else leave album */
+            if (query[0]) { clear_query(); rebuild_view(); }
+            else if (in_album) back_to_albums();
+            return;
+        case 'o':
+            if (tab != TAB_TRACKS) return;
+            track_sort = (track_sort + 1) % 4;
+            save_settings();
+            refresh_lists(0);
+            notice("Sorted by %s", sort_names[track_sort]);
+            return;
+    }
+    if (track >= 0) switch (k) {                     /* the ones that need a song */
+        case 'a': case 'A': {
+            int n = k == 'a' ? 1 : nview;            /* A: the whole list */
+            int *list = xmalloc((size_t)n * sizeof *list);
+            memcpy(list, k == 'a' ? &track : view, (size_t)n * sizeof *list);
+            pick_start(list, n);
+            return;
+        }
+        case 'f': toggle_favorite(track); return;
+        case 'N': toggle_upnext(track); return;
+        case 'x': take_out(track); return;
+        case KEY_DELETE:
+            if (tab == TAB_PLAYLISTS) take_out(track);
+            else delete_target = track;
+            return;
+        case 'i': import_target = track; import_open = 1; import_len = 0; import_path[0] = '\0'; return;
+    }
+    common_key(k);
+}
+
+static void reader_key(int k) {
+    switch (k) {
+        case KEY_UP: case 'k': reader_scroll(-1); break;
+        case KEY_DOWN: case 'j': reader_scroll(1); break;
+        case KEY_PGUP: reader_scroll(-reader_page); break;
+        case KEY_PGDN: reader_scroll(reader_page); break;
+        case KEY_HOME: case 'g': reader_top = 0; break;
+        case KEY_END: case 'G': reader_top = reader_count; break;
+        case 27: case 'L': case 'l': reader_open = 0; force_full = 1; break;
+        case KEY_LEFT: seek(-seek_step); break;
+        case KEY_RIGHT: seek(seek_step); break;
+        case ' ': case 'p': case 'n': case 'b': case '-': case '+': case '=': case 'q': case 3:
+            common_key(k); break;
+    }
+}
+
+/* one key press, sent to whatever is on top */
+static void handle_key(int k) {
+    if (k < 0) return;
+    if (k == KEY_PASTE && !typing_text()) {
+        if (kb_capture || pl_confirm || delete_target >= 0 || editing) return;
+        if (guide_open) { guide_open = 0; save_settings(); }
+        reader_open = 0;                             /* show what became of it */
+        handle_drop(paste_buf);
+        force_full = 1;
+        return;
+    }
+    if (guide_open) {
+        if (k == 3 || kb_translate(k) == 'q') quit_aqua();
+        else if (k == 27 || k == '\r' || k == '\n' || k == ' ' || k == '?') {
+            guide_open = 0; save_settings(); force_full = 1;
+        }
+        return;
+    }
+    if (name_open) {
+        if (k == 3) quit_aqua();
+        else if (k == 27) name_open = 0;
+        else if (k == '\r' || k == '\n') name_finish();
+        else text_edit(name_buf, sizeof name_buf, &name_len, k, 0);
+        return;
+    }
+    if (import_open) {
+        if (k == 3) quit_aqua();
+        else if (k == 27) import_open = 0;
+        else if (k == '\r' || k == '\n') {
+            char path[PATH_MAX];
+            drop_plain(import_path, path, sizeof path);
+            if (file_mtime(import_path)) snprintf(path, sizeof path, "%s", import_path);
+            notice(import_lyrics(import_target, path) ? "Lyrics imported"
+                   : "Import failed: check the path, the size, and that the song has no .lrc yet");
+            import_open = 0;
+        } else text_edit(import_path, sizeof import_path, &import_len, k, 1);
+        return;
+    }
+    if (pl_confirm) {
+        pl_confirm = 0;
+        if (k == 'y' || k == 'Y') {
+            char name[1024];
+            snprintf(name, sizeof name, "%s", pls[pl_target].name);
+            if (pl_delete(pl_target)) notice("Deleted the playlist %s", name);
+            else                      notice("Could not delete the playlist %s", name);
+            refresh_lists(1);
+        }
+        return;
+    }
+    if (delete_target >= 0) {
+        int track = delete_target;
+        delete_target = -1;
+        if (k == 'y' || k == 'Y') delete_selected(track);
+        return;
+    }
+    if (pick_open) {
+        if (move_key(k, &picksel, npls + 1, 1)) return;
+        if (k == 3) quit_aqua();
+        else if (k == 27 || k == 'q') pick_open = 0;
+        else if (k == 'c' || ((k == '\r' || k == '\n') && picksel == npls)) name_start(NAME_NEW_PICK, "");
+        else if (k == '\r' || k == '\n') pick_finish(picksel);
+        return;
+    }
+    if (reader_open && has_lyrics()) { reader_key(kb_translate(k)); return; }
+    if (kb_open) { keybinds_key(k); return; }
+    if (searching) { search_key(k); return; }
+    if (tab == TAB_SETTINGS && editing) {
+        if (editing == 3) fade_key(k);
+        else if (editing == 1) color_key(k);
+        else if (k == 3) quit_aqua();
+        else if (k == 27) editing = 0;
+        else if (k == '\r' || k == '\n') { editing = 0; folder_typed(); }
+        else text_edit(pbuf, sizeof pbuf, &plen, k, 1);
+        return;
+    }
+    /* a custom key stands in for the action's built-in key; never while the
+     * user is typing text */
+    k = kb_translate(k);
+    if (tab == TAB_SETTINGS) { if (mf_open) folders_key(k); else settings_key(k); }
+    else if (tab == TAB_SCOPE) scope_key(k);
+    else if (on_album_list()) album_list_key(k);
+    else track_list_key(k);
+}
+
+/* the longest the loop may sleep when no key arrives */
+static int idle_ms(int probing, int animating) {
+    if (animating) return PLAT_SCOPE_MS;
+    if (probing || lyric_probe.busy) return 10;
+    if (volume_waiting() || (cur >= 0 && lyric_timed && !paused)) return 30;
+#ifdef _WIN32
+    /* fades and audio-session retries need a steady tick; otherwise only the
+     * clock and the media keys are waiting */
+    double dur = cur >= 0 ? tracks[cur].dur : 0;
+    if (vol_sync || fade_in_active || (cur >= 0 && !paused && fade_out > 0 && dur > 0 && dur - elapsed() < fade_out + 0.5))
+        return PLAT_MAX_IDLE_MS;
+    return 100;
+#else
+    return PLAT_MAX_IDLE_MS;
+#endif
+}
+
+/* decide what this run plays: the saved folders, or the ones given on the
+ * command line (see "music folders") */
+static void startup_folders(char **dirs, int ndirs, int only_files) {
+    char path[PATH_MAX];
+    int saved = nfolders;
+    for (int i = 0; i < nfolders; i++) {
+        char *p = folders[i].path;
+        size_t n = strlen(p);
+        while (n > 1 && IS_SEP(p[n - 1])) p[--n] = '\0';
+    }
+    if (ndirs) snprintf(launch_arg, sizeof launch_arg, "%s", dirs[0]);
+    if (saved && (!ndirs || (ndirs == 1 && !strcmp(launch_arg, music_from)))) {
+        for (int i = 0; i < nfolders; i++) folders[i].loaded = 1;
+        library_scan();
+        int found = 0;
+        for (int i = 0; i < nfolders; i++) found += folders[i].count;
+        for (int i = 0; i < nfolders; i++)
+            if (folders[i].missing) notice("Music folder not found: %s", folders[i].path);
+        if (found || only_files) return;
+    } else folders_override = saved > 0 || ndirs > 1;
+    /* no saved list, or nothing in it is there: the folder aqua was started on */
+    for (int i = 0; i < (ndirs ? ndirs : !only_files); i++) {
+        if (!folder_path(ndirs ? dirs[i] : ".", path)) continue;
+        int at = -1;
+        for (int k = 0; k < nfolders; k++) if (path_eq(folders[k].path, path)) at = k;
+        if (at < 0) { if (!folder_put(path)) break; at = nfolders - 1; }
+        folders[at].loaded = 1;
+    }
+    library_scan();
+}
+
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    /* the arguments in UTF-8: argv has already lost what the code page lacks */
+    WCHAR **wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (wide) {
+        argv = xmalloc((size_t)(argc + 1) * sizeof *argv);
+        for (int i = 0; i < argc; i++) {
+            argv[i] = xmalloc(PATH_MAX);
+            if (!wide_to_utf8(wide[i], argv[i], PATH_MAX)) argv[i][0] = '\0';
+        }
+        LocalFree(wide);
+    }
+#endif
+    /* folders to play, and files to add (dropped onto aqua's icon, or "Open with") */
+    int ndirs = 0, nfiles = 0;
+    char **dirs = xmalloc((size_t)(argc + 1) * sizeof *dirs), **files = xmalloc((size_t)(argc + 1) * sizeof *files);
+    for (int i = 1; i < argc; i++) {
+        if (is_dir(argv[i])) dirs[ndirs++] = argv[i];
+        else if (file_mtime(argv[i])) files[nfiles++] = argv[i];
+        else { fprintf(stderr, "aqua: no such file or folder: %s\n", argv[i]); return 1; }
+    }
+
     platform_init();
     init_cache_path();
     kb_defaults();
-    load_settings();                     /* first: it may name the music folder */
+    load_settings();                     /* first: it may name the music folders */
     settings_rows();
+    startup_folders(dirs, ndirs, nfiles && !ndirs);
+    added_load();
+    pl_load_all();
+    library_meta();
 
-    /* The folder to play: the one aqua was started on, unless Settings >
-     * Music folder has replaced it (see "music folder" above). If the saved
-     * folder has gone missing or empty, fall back rather than refuse to start. */
-    if (argc > 1) snprintf(launch_arg, sizeof launch_arg, "%s", argv[1]);
-    const char *dir = launch_arg[0] ? launch_arg : ".";
-    if (music_dir[0] && (!launch_arg[0] || strcmp(launch_arg, music_from) == 0)) {
-        scan_dir(music_dir, 6);
-        if (ntracks > 0) dir = music_dir;
-        else startup_note = "Note: the saved music folder is missing or empty, so aqua is playing the folder it was started on";
-    }
-    if (ntracks == 0) scan_dir(dir, 6);
-    if (ntracks == 0) {
-        fprintf(stderr, "No audio files found in '%s'.\n", dir);
-        return 1;
-    }
-    if (!abs_path(dir, lib_dir)) snprintf(lib_dir, sizeof lib_dir, "%s", dir);
-    qsort(tracks, ntracks, sizeof(Track), cmp_track);
-
-    load_cache();
-
-    /* canonical paths + mtimes, then prefill durations from cache.
-     * The canonical path lives in a stack buffer: it's needed only here (as
-     * the cache key) and again at save time, so a 5,000-track library
-     * doesn't carry 5,000 ~80-byte path strings all session. */
-    for (int i = 0; i < ntracks; i++) {
-        char rp[PATH_MAX];
-        const char *ap = abs_path(tracks[i].path, rp) ? rp : tracks[i].path;
-#ifdef _WIN32
-        tracks[i].mtime = file_mtime(tracks[i].path);
-#else
-        struct stat st;
-        if (stat(tracks[i].path, &st) == 0) tracks[i].mtime = (long)st.st_mtime;
-#endif
-        CacheEnt *e = cache_lookup(ap, tracks[i].mtime);
-        if (e) {
-            tracks[i].dur = e->dur;          /* may be -1: probed, no duration */
-            tracks[i].trackno = e->trackno;
-            tracks[i].title  = e->title  ? strpool(e->title)  : NULL;
-            tracks[i].artist = e->artist ? intern(e->artist) : NULL;
-            tracks[i].album  = e->album  ? intern(e->album)  : NULL;
-            tracks[i].probed = 1;            /* cached: don't probe again */
-            apply_group(&tracks[i]);
-            /* consumed: the tags now live in tracks[] (shared/interned); the
-             * entry is marked dead and goes when the buffer is released.
-             * save_cache() re-creates it at exit, so nothing is lost. */
-            e->dead = 1;
-        }
-    }
-    /* drop consumed entries: their data lives in tracks[] only. Survivors
-     * are files probed under a different folder or with a newer mtime —
-     * their strings point into cache_buf and must be copied out before
-     * the buffer is freed. */
-    {
-        int w = 0;
-        for (int i = 0; i < ncache; i++) {
-            if (cache[i].dead) continue;
-            CacheEnt *e = &cache[w];
-            if (w != i) *e = cache[i];
-            e->path = xstrdup(e->path);
-            if (e->title)  e->title  = xstrdup(e->title);
-            if (e->artist) e->artist = xstrdup(e->artist);
-            if (e->album)  e->album  = xstrdup(e->album);
-            w++;
-        }
-        ncache = w;
-    }
-    big_free(cache_buf);                  /* pages straight back to the OS */
-    cache_buf = NULL;
-    /* the cache array: fully consumed -> release it; a few survivors (probed
-     * under another folder, or with a newer mtime) -> move them to a compact
-     * heap array and release the big one. save_cache() grows it again. */
-    if (ncache == 0) { big_free(cache); cache = NULL; capcache = 0; }
-    else {
-        CacheEnt *heapsrv = xmalloc((size_t)ncache * sizeof(CacheEnt));
-        memcpy(heapsrv, cache, (size_t)ncache * sizeof(CacheEnt));
-        big_free(cache);
-        cache = heapsrv; capcache = ncache;
-    }
-#ifdef __GLIBC__
-    /* the freed cache strings leave holes glibc keeps resident; give the
-     * pages back so the steady-state footprint is the library, not the
-     * load transient */
-    malloc_trim(0);
-#endif
-
-    srand((unsigned)time(NULL));
-    queue = xmalloc(ntracks * sizeof(int));
+    srand((unsigned)time(NULL) ^ (unsigned)(now_sec() * 1e6));
     rebuild_view();   /* initial view = all tracks; also builds the queue */
     build_albums();   /* album list for the Albums tab */
     if (start_tab != TAB_TRACKS) switch_tab(start_tab);   /* Settings: Start on tab */
 
     volume_init();
-
     media_keys_init();
-
     term_raw();
     printf("\033[2J");
     fflush(stdout);
 
-    draw();
+    int last = last_path[0] ? path_find(last_path) : -1;
+    if (nfiles) {
+        if (tab != TAB_TRACKS) switch_tab(TAB_TRACKS);
+        int first = drop_paths(files, nfiles);
+        if (first >= 0 && select_in_view(first)) play_selected();
+    } else if (last >= 0 && select_in_view(last) && last_pos > 5 && tab == TAB_TRACKS) {
+        char name[1024], at[16];
+        fmt_time(last_pos, at, sizeof at);
+        notice("Press space to pick up where you left off: %s at %s", disp_title(&tracks[last], name, sizeof name), at);
+    }
+    free(dirs); free(files);
 
-    /* Durations are probed lazily in the loop below (one ffprobe per file),
-     * so the UI is responsive immediately even with thousands of tracks. */
-    int probe_idx = 0;
-    int probed_new = 0;
+    draw();
     double last_draw = 0;
 
-    int running = 1;
     while (running && !g_stop && !instance_quit_requested()) {
         media_keys_poll();
         /* reap a naturally-finished track -> advance */
@@ -3979,407 +5068,21 @@ int main(int argc, char **argv) {
         }
 
         volume_tick();   /* live-volume retries, debounced restarts, fades */
+        lyrics_tick();
 
         int scoping = (tab == TAB_SCOPE);
         if (scoping) scope_pump();
         int moving = scoping && cur >= 0 && !paused;   /* the scope is animating */
 
-        int probing = probe_idx < ntracks;
+        /* Tags are read a few files at a time in the background, so the UI is
+         * responsive immediately even with thousands of new tracks. */
+        int probing = probe_tick();
 
-        /* While probing, poll key input without blocking so durations make
-         * steady progress; otherwise sleep until a key arrives (POSIX) or a
-         * short tick (Windows: fades and audio-session retries need it). */
-        int wait_ms = probing ? 0 : moving ? PLAT_SCOPE_MS
-                    : (volume_waiting() || (cur >= 0 && lyric_timed && !paused)) ? 50 : PLAT_MAX_IDLE_MS;
-        if (wait_key(wait_ms)) {
-            int k = read_key();
-            if (guide_open) {
-                if (k == 3 || kb_translate(k) == 'q') running = 0;
-                else if (k == 27 || k == '\r' || k == '\n' || k == ' ') {
-                    guide_open = 0; save_settings(); force_full = 1;
-                }
-                draw();
-                continue;
-            }
-            if (import_open) {
-                if (k == 27) { import_open = 0; import_msg = "Import cancelled"; }
-                else if (k == '\r' || k == '\n') {
-                    if (import_len >= 2 && import_path[0] == '"' && import_path[import_len-1] == '"') {
-                        import_path[--import_len] = 0;
-                        memmove(import_path, import_path + 1, (size_t)import_len);
-                    }
-                    import_msg = import_lyrics(import_target, import_path) ? "Lyrics imported" : "Import failed: check path, size, and existing LRC";
-                    import_open = 0;
-                } else if (k == 8 || k == 127) {
-                    if (import_len) import_path[--import_len] = 0;
-                } else if (k >= 32 && k < 256 && import_len < (int)sizeof import_path - 1) {
-                    import_path[import_len++] = (char)k; import_path[import_len] = 0;
-                }
-                draw();
-                continue;
-            }
-            if (delete_target >= 0) {
-                if (k == 'y' || k == 'Y') { delete_selected(delete_target); probe_idx=0; }
-                if (k>0) delete_target=-1;
-                draw();
-                continue;
-            }
-            if (k>0) delete_failed=0;
-            if (k==KEY_DELETE && !searching && !editing && !reader_open && !kb_open &&
-                !on_album_list() && tab!=TAB_SCOPE && tab!=TAB_SETTINGS && nview) {
-                delete_target=view[sel];
-                draw();
-                continue;
-            }
-            if (cur >= 0 && (metadata_lyrics || lyric_timed) && reader_open) {
-                switch (kb_translate(k)) {
-                    case KEY_UP: case 'k': reader_scroll(-1); break;
-                    case KEY_DOWN: case 'j': reader_scroll(1); break;
-                    case KEY_PGUP: reader_scroll(-reader_page); break;
-                    case KEY_PGDN: reader_scroll(reader_page); break;
-                    case KEY_HOME: case 'g': reader_top = 0; break;
-                    case KEY_END: case 'G': reader_top = reader_count; break;
-                    case 27: case 'L': case 'l': reader_open = 0; force_full = 1; break;
-                    case ' ': case 'p': toggle_pause(); break;
-                    case 'n': next_track(); break;
-                    case 'b': prev_track(); break;
-                    case KEY_LEFT: seek(-seek_step); break;
-                    case KEY_RIGHT: seek(seek_step); break;
-                    case '-': set_volume(-vol_step); break;
-                    case '+': case '=': set_volume(vol_step); break;
-                    case 'q': case 3: running = 0; break;
-                }
-                draw();
-                continue;
-            }
-            if (cur >= 0 && (kb_translate(k) == 'l' || k == 'L') && !editing && !searching && !kb_open) {
-                if (metadata_lyrics || lyric_timed) { reader_open = 1; force_full = 1; }
-                draw();
-                continue;
-            }
-            if (kb_translate(k) == 'i' && !searching && !editing && !kb_open && !on_album_list() &&
-                tab != TAB_SCOPE && tab != TAB_SETTINGS && nview) {
-                import_target = view[sel]; import_open = 1; import_len = 0;
-                import_path[0] = 0; import_msg = "";
-                draw();
-                continue;
-            }
-            int alist = on_album_list();
-
-            if (kb_open) {
-                /* ---- keybind editor ---- */
-                if (kb_capture) {
-                    if (k == 27) { kb_capture = 0; set_msg = "cancelled"; }
-                    else if (k == 3) { kb_capture = 0; }
-                    else if (k > 0) {
-                        kb_assign(k);
-                        kb_capture = 0;
-                        save_settings();
-                        set_msg = "key updated";
-                    }
-                } else {
-                    switch (k) {
-                        case KEY_UP: case 'k': if (kbsel > 0) kbsel--; break;
-                        case KEY_DOWN: case 'j': if (kbsel < KB_COUNT - 1) kbsel++; break;
-                        case KEY_HOME: case 'g': kbsel = 0; break;
-                        case KEY_END: case 'G': kbsel = KB_COUNT - 1; break;
-                        case '\r': case '\n': kb_capture = 1; set_msg = ""; break;
-                        case 127: case 8:
-                            kb_key[kbsel] = kb_def[kbsel];
-                            save_settings();
-                            set_msg = "default restored";
-                            break;
-                        case 27: case 'q': kb_open = 0; set_msg = ""; break;
-                        case 3: running = 0; break;
-                    }
-                }
-                draw();
-                last_draw = now_sec();
-                continue;
-            }
-
-            /* a custom key stands in for the action's built-in key; never
-             * while the user is typing text */
-            if (!searching && !(tab == TAB_SETTINGS && editing) && k > 0)
-                k = kb_translate(k);
-
-            if (tab == TAB_SETTINGS && editing == 2) {
-                /* ---- typing a music folder ---- */
-                switch (k) {
-                    case '\r': case '\n':
-                        editing = 0;
-                        music_apply();
-                        if (relaunch) running = 0;       /* saved: start over on it */
-                        break;
-                    case 27: editing = 0; break;                     /* esc: cancel */
-                    case 127: case 8:                                /* backspace */
-                        if (plen > 0) pbuf[--plen] = '\0';
-                        break;
-                    case 3: running = 0; break;
-                    default:
-                        if (k >= 32 && k < 256 && k != 127 && plen < (int)sizeof(pbuf) - 1) {
-                            pbuf[plen++] = (char)k; pbuf[plen] = '\0';
-                        }
-                        break;
-                }
-            } else if (tab == TAB_SETTINGS && editing == 3) {
-                /* ---- typing a fade length in seconds ---- */
-                switch (k) {
-                    case '\r': case '\n': {
-                        editing = 0;
-                        if (flen == 0) break;            /* nothing typed: keep the fade */
-                        double v = atof(fbuf);
-                        if (v < 0) v = 0;
-                        if (v > 60) v = 60;
-                        if (set_row() == SET_FADEIN) fade_in = v;
-                        else                         fade_out = v;
-                        save_settings();
-                        set_msg = v > 0 ? "fade saved" : "fade off";
-                        break;
-                    }
-                    case 27: editing = 0; break;                     /* esc: cancel */
-                    case 127: case 8:
-                        if (flen > 0) fbuf[--flen] = '\0';
-                        break;
-                    case 3: running = 0; break;
-                    default:
-                        if (((k >= '0' && k <= '9') || k == '.') &&
-                            flen < (int)sizeof(fbuf) - 1) {
-                            fbuf[flen++] = (char)k;
-                            fbuf[flen] = '\0';
-                        }
-                        break;
-                }
-            } else if (tab == TAB_SETTINGS && editing) {
-                /* ---- typing a colour code (valid codes preview live) ---- */
-                Color *ec = row_color(set_row());
-                switch (k) {
-                    case '\r': case '\n':
-                        editing = 0;
-                        if (elen == 0) { set_color(ec, eprev); break; }
-                        if (set_color(ec, ebuf)) { save_settings(); set_msg = "color updated"; }
-                        else {
-                            set_color(ec, eprev);
-                            set_msg = "invalid code - use #rrggbb, 0-255 or default";
-                        }
-                        break;
-                    case 27: editing = 0; set_color(ec, eprev); break;   /* esc: cancel */
-                    case 127: case 8:                                /* backspace */
-                        if (elen > 0) ebuf[--elen] = '\0';
-                        if ((ebuf[0] == '#' && elen == 4) || !set_color(ec, ebuf))
-                            set_color(ec, eprev);   /* #rgb shorthand applies on enter only */
-                        break;
-                    case 3: set_color(ec, eprev); running = 0; break;
-                    default:
-                        if (k > 32 && k < 127 && elen < (int)sizeof(ebuf) - 1) {
-                            ebuf[elen++] = (char)k; ebuf[elen] = '\0';
-                            if ((ebuf[0] == '#' && elen == 4) || !set_color(ec, ebuf))
-                            set_color(ec, eprev);   /* #rgb shorthand applies on enter only */
-                        }
-                        break;
-                }
-            } else if (tab == TAB_SETTINGS) {
-                /* ---- settings list ---- */
-                switch (k) {
-                    case KEY_UP: case 'k': if (setsel > 0) setsel--; break;
-                    case KEY_DOWN: case 'j': if (setsel < nset - 1) setsel++; break;
-                    case KEY_HOME: case 'g': setsel = 0; break;
-                    case KEY_END: case 'G': setsel = nset - 1; break;
-                    case '\r': case '\n': case KEY_RIGHT:
-                        if (set_row() == SET_MUSIC) {    /* edit the path, starting from the current one */
-                            editing = 2; set_msg = "";
-                            snprintf(pbuf, sizeof pbuf, "%.*s", (int)sizeof pbuf - 1, lib_dir);
-                            plen = (int)strlen(pbuf);
-                        } else if (row_color(set_row())) {
-                            editing = 1; elen = 0; ebuf[0] = '\0'; set_msg = "";
-                            snprintf(eprev, sizeof eprev, "%s", row_color(set_row())->code);
-                        } else if (set_row() == SET_KEYBINDS) {
-                            kb_open = 1; kbsel = 0; kb_capture = 0; set_msg = "";
-                        } else if (set_row() == SET_GUIDE) {
-                            guide_open = 1;
-                        } else if (set_row() == SET_FADEIN || set_row() == SET_FADEOUT) {
-                            if (k == KEY_RIGHT) setting_step(1);
-                            else {
-                                editing = 3; set_msg = "";
-                                fbuf[0] = '\0'; flen = 0;   /* type the new length */
-                            }
-                        } else if (set_row() == SET_RESET) {
-                            if (k != KEY_RIGHT) settings_reset();
-                        } else setting_step(1);
-                        break;
-                    case KEY_LEFT: setting_step(-1); break;
-                    case ' ': case 'p': if (cur >= 0) toggle_pause(); break;
-                    case 'n': next_track(); break;
-                    case 'b': prev_track(); break;
-                    case '-': case '_': set_volume(-vol_step); break;
-                    case '+': case '=': set_volume(vol_step); break;
-                    case '\t': switch_tab(tab_step(1)); break;
-                    case KEY_BTAB: switch_tab(tab_step(-1)); break;
-                    case '1': case '2': case '3': case '4': case '5': case '6':
-                        tab_jump(k - '1'); break;         /* jump straight to a tab */
-                    case 'q': case 3: running = 0; break;
-                }
-            } else if (tab == TAB_SCOPE) {
-                /* ---- oscilloscope ---- */
-                switch (k) {
-                    case 'm': sc_mode = (sc_mode + 1) % 3; save_settings(); break;
-                    case KEY_UP: case 'k':   sc_span = cycle_opt(sc_span_opts, 5, sc_span, 1);  save_settings(); break;
-                    case KEY_DOWN: case 'j': sc_span = cycle_opt(sc_span_opts, 5, sc_span, -1); save_settings(); break;
-                    case ' ': case 'p':
-                        if (cur < 0) { if (nview > 0) play_track(view[sel], 0); }
-                        else toggle_pause();
-                        break;
-                    case 'n': next_track(); break;
-                    case 'b': prev_track(); break;
-                    case KEY_RIGHT: seek(seek_step); break;
-                    case KEY_LEFT: seek(-seek_step); break;
-                    case '-': case '_': set_volume(-vol_step); break;
-                    case '+': case '=': set_volume(vol_step); break;
-                    case 'r': repeat = (repeat + 1) % 3; save_settings(); break;
-                    case 's': shuffle = !shuffle; build_queue(); save_settings(); break;
-                    case '\t': switch_tab(tab_step(1)); break;
-                    case KEY_BTAB: switch_tab(tab_step(-1)); break;
-                    case '1': case '2': case '3': case '4': case '5': case '6':
-                        tab_jump(k - '1'); break;         /* jump straight to a tab */
-                    case 'q': case 3: running = 0; break;
-                }
-            } else if (searching) {
-                /* ---- search input mode (filters the active list) ---- */
-                switch (k) {
-                    case KEY_UP:
-                        if (alist) { if (alsel > 0) alsel--; }
-                        else      { if (sel > 0) sel--; } break;
-                    case KEY_DOWN:
-                        if (alist) { if (alsel < nalview - 1) alsel++; }
-                        else      { if (sel < nview - 1) sel++; } break;
-                    case KEY_HOME:
-                        if (alist) alsel = 0; else sel = 0; break;
-                    case KEY_END:
-                        if (alist) alsel = nalview ? nalview - 1 : 0;
-                        else sel = nview ? nview - 1 : 0;
-                        break;
-                    case KEY_PGUP:
-                        if (alist) alsel = alsel > page_size ? alsel - page_size : 0;
-                        else sel = sel > page_size ? sel - page_size : 0;
-                        break;
-                    case KEY_PGDN:
-                        if (alist)
-                            alsel = alsel + page_size < nalview
-                                  ? alsel + page_size : (nalview ? nalview - 1 : 0);
-                        else
-                            sel = sel + page_size < nview
-                                ? sel + page_size : (nview ? nview - 1 : 0);
-                        break;
-                    case '\r': case '\n':
-                        searching = 0;                               /* keep filter */
-                        if (alist) { if (nalview > 0) open_album(alview[alsel]); }
-                        else if (nview > 0) play_track(view[sel], 0);
-                        break;
-                    case 27:                                         /* esc: clear */
-                        searching = 0; clear_query(); apply_query();
-                        break;
-                    case 127: case 8:                                /* backspace */
-                        if (qlen > 0) { query[--qlen] = '\0'; apply_query(); }
-                        break;
-                    default:
-                        /* printable ASCII/ANSI bytes; decoded KEY_* codes and
-                         * ignored keys (-1) never reach this branch */
-                        if (k >= 32 && k < 256 && k != 127 &&
-                            qlen < (int)sizeof(query) - 1) {
-                            query[qlen++] = (char)k; query[qlen] = '\0';
-                            apply_query();
-                        }
-                        break;
-                }
-            } else if (alist) {
-                /* ---- album list ---- */
-                switch (k) {
-                    case KEY_UP: case 'k': if (alsel > 0) alsel--; break;
-                    case KEY_DOWN: case 'j': if (alsel < nalview - 1) alsel++; break;
-                    case '\r': case '\n': case KEY_RIGHT: /* enter / right -> open */
-                        if (nalview > 0) open_album(alview[alsel]);
-                        break;
-                    case KEY_HOME: case 'g': alsel = 0; break;
-                    case KEY_END: case 'G': alsel = nalview ? nalview - 1 : 0; break;
-                    case KEY_PGUP:
-                        alsel = alsel > page_size ? alsel - page_size : 0; break;
-                    case KEY_PGDN:
-                        alsel = alsel + page_size < nalview
-                              ? alsel + page_size : (nalview ? nalview - 1 : 0); break;
-                    case '\t': switch_tab(tab_step(1)); break;
-                    case KEY_BTAB: switch_tab(tab_step(-1)); break;
-                    case '1': case '2': case '3': case '4': case '5': case '6':
-                        tab_jump(k - '1'); break;         /* jump straight to a tab */
-                    case '/': searching = 1; break;
-                    case 27: if (query[0]) { clear_query(); rebuild_albums_view(); } break;
-                    case 'q': case 3: running = 0; break;   /* Ctrl-C = byte 3 here */
-                }
-            } else {
-                /* ---- track list (Tracks tab or an opened album) ---- */
-                switch (k) {
-                    case KEY_UP: case 'k': if (sel > 0) sel--; break;
-                    case KEY_DOWN: case 'j': if (sel < nview - 1) sel++; break;
-                    case '\r': case '\n': if (nview > 0) play_track(view[sel], 0); break;
-                    case ' ': case 'p':
-                        if (cur < 0) { if (nview > 0) play_track(view[sel], 0); }
-                        else toggle_pause();
-                        break;
-                    case 'n': next_track(); break;
-                    case 'b': prev_track(); break;
-                    case KEY_RIGHT: seek(seek_step); break;    /* right */
-                    case KEY_LEFT: seek(-seek_step); break;    /* left */
-                    case '-': case '_': set_volume(-vol_step); break;
-                    case '+': case '=': set_volume(vol_step); break;
-                    case 'r': repeat = (repeat + 1) % 3; save_settings(); break;
-                    case 's': shuffle = !shuffle; build_queue(); save_settings(); break;
-                    case '\t': switch_tab(tab_step(1)); break;
-                    case KEY_BTAB: switch_tab(tab_step(-1)); break;
-                    case '1': case '2': case '3': case '4': case '5': case '6':
-                        tab_jump(k - '1'); break;         /* jump straight to a tab */
-                    case '/': searching = 1; break;
-                    case 27:                      /* esc: clear filter, else leave album */
-                        if (query[0]) { clear_query(); rebuild_view(); }
-                        else if (in_album) back_to_albums();
-                        break;
-                    case KEY_HOME: case 'g': sel = 0; break;
-                    case KEY_END: case 'G': sel = nview ? nview - 1 : 0; break;
-                    case KEY_PGUP:
-                        sel = sel > page_size ? sel - page_size : 0; break;
-                    case KEY_PGDN:
-                        sel = sel + page_size < nview
-                            ? sel + page_size : (nview ? nview - 1 : 0); break;
-                    case 'q': case 3: running = 0; break;   /* Ctrl-C = byte 3 here */
-                }
-            }
+        if (wait_key(idle_ms(probing, moving))) {
+            handle_key(read_key());
             draw();
             last_draw = now_sec();
-            continue;   /* respond to the key immediately */
-        }
-
-        /* probe a small batch of unprobed tracks this tick. Cached tracks
-         * already have metadata, so they're skipped instantly. */
-        if (probing) {
-            int probed = 0;
-            while (probed < 4 && probe_idx < ntracks) {
-                if (!tracks[probe_idx].probed) {
-                    tracks[probe_idx].probed = probe_meta(&tracks[probe_idx]);
-                    probed_new += tracks[probe_idx].probed;
-                    probed++;
-                }
-                probe_idx++;
-            }
-            /* tags just loaded may change albums/grouping: refresh lists,
-             * keeping the track-list highlight on the same track. */
-            if (probed > 0) {
-                build_albums();
-                if (on_album_list()) rebuild_albums_view();
-                else {
-                    int seltrack = (sel < nview) ? view[sel] : -1;
-                    rebuild_view();
-                    if (seltrack >= 0) select_in_view(seltrack);
-                }
-            }
-            if (probe_idx >= ntracks && probed_new) { save_cache(); probed_new = 0; }
+            continue;   /* respond to the next key immediately */
         }
 
         /* throttle redraws to ~10/sec so probing/progress stay smooth; the
@@ -4388,56 +5091,18 @@ int main(int argc, char **argv) {
         if (t - last_draw >= (moving ? 1.0 / sc_fps : cur>=0 && lyric_timed && !paused ? 1.0/30 : 0.1)) { draw(); last_draw = t; }
     }
 
+    if (cur >= 0) {                      /* offer to resume here next time */
+        snprintf(last_path, sizeof last_path, "%s", tracks[cur].path);
+        last_pos = elapsed();
+    }
+    if (!guide_open) save_settings();    /* no settings file yet = the guide is still to be read */
     stop_child();
     scope_stop();
-    save_cache();          /* persist anything probed this session */
+    for (int i = 0; i < PROBE_JOBS; i++) { probe_cancel(&probes[i]); free(probes[i].out); }
+    probe_cancel(&lyric_probe);
+    if (probe_unsaved) save_cache();     /* persist anything probed this session */
     media_keys_release();
-    free_arena();          /* track strings: one bulk release, no per-string frees */
-    free(reader_rows);
-    free(lyric_data);
-    free(word_marks);
-    free(cues);
-    free_intern();
-#ifdef _WIN32
-    if (tracks) { VirtualFree(tracks, 0, MEM_RELEASE); tracks = NULL; }
-#else
-    free(tracks);
-    tracks = NULL;
-#endif
     term_restore();
-    platform_release();    /* the relaunch below is a new instance, not a second copy */
-    if (relaunch) {
-        /* Settings > Music folder: start over on the new folder. Everything
-         * above has been saved and released, so this is a clean second run
-         * with the same command line as before; the saved folder takes over. */
-#ifdef _WIN32
-        /* Windows has no exec: run a fresh copy in this same console, wait
-         * for it, and pass its exit code on. */
-        char exe[PATH_MAX], cmd[PATH_MAX * 2 + 16];
-        if (GetModuleFileNameA(NULL, exe, sizeof exe)) {
-            size_t al = strlen(launch_arg);
-            if (al)     /* a trailing backslash would otherwise escape the closing quote */
-                snprintf(cmd, sizeof cmd, "\"%s\" \"%s%s\"", exe, launch_arg,
-                         launch_arg[al - 1] == '\\' ? "\\" : "");
-            else
-                snprintf(cmd, sizeof cmd, "\"%s\"", exe);
-            STARTUPINFOA si; memset(&si, 0, sizeof si); si.cb = sizeof si;
-            PROCESS_INFORMATION pi; memset(&pi, 0, sizeof pi);
-            if (CreateProcessA(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-                CloseHandle(pi.hThread);
-                WaitForSingleObject(pi.hProcess, INFINITE);
-                DWORD code = 0;
-                GetExitCodeProcess(pi.hProcess, &code);
-                CloseHandle(pi.hProcess);
-                return (int)code;
-            }
-        }
-#else
-        if (launch_arg[0]) execlp(g_argv0, g_argv0, launch_arg, (char *)NULL);
-        else               execlp(g_argv0, g_argv0, (char *)NULL);
-#endif
-        fprintf(stderr, "aqua: the music folder is saved, but aqua could not restart itself - start it again.\n");
-        return 1;
-    }
-    return 0;
+    platform_release();
+    return 0;                            /* the library itself goes with the process */
 }

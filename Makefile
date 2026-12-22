@@ -18,27 +18,33 @@ DISTTGZ = $(DISTDIR).tar.gz
 
 all: $(BIN)
 
-$(BIN): aqua.c lyrics.h lyrics_reader.h media_linux.h
+HEADERS = library.h lyrics.h lyrics_reader.h media_linux.h playlists.h
+
+$(BIN): aqua.c $(HEADERS)
 	$(CC) $(CFLAGS) -o $(BIN) aqua.c $(LDLIBS)
 
 ifneq ($(OS),Windows_NT)
-tests/test_aqua: tests/test_aqua.c aqua.c lyrics.h lyrics_reader.h media_linux.h
+tests/test_aqua: tests/test_aqua.c aqua.c $(HEADERS)
 	$(CC) $(CFLAGS) -o tests/test_aqua tests/test_aqua.c $(LDLIBS)
 
 tests/test_lyrics: tests/test_lyrics.c lyrics.h lyrics_reader.h
 	$(CC) $(CFLAGS) -o tests/test_lyrics tests/test_lyrics.c
 
-test: tests/test_aqua tests/test_lyrics
+tests/test_library: tests/test_library.c aqua.c $(HEADERS)
+	$(CC) $(CFLAGS) -o tests/test_library tests/test_library.c $(LDLIBS)
+
+test: tests/test_aqua tests/test_library tests/test_lyrics
 	./tests/test_aqua
+	./tests/test_library
 	./tests/test_lyrics
 
 # A release tarball is built on Linux; on Windows ship the compiled aqua.exe,
 # or run install-windows.ps1 to build and install it.
-dist: $(BIN) tests/test_aqua tests/test_lyrics
+dist: $(BIN) tests/test_aqua tests/test_library tests/test_lyrics
 	rm -rf "$(DISTDIR)"
 	mkdir -p "$(DISTDIR)/tests"
-	cp $(BIN) aqua.c lyrics.h lyrics_reader.h media_linux.h Makefile README.md LICENSE "$(DISTDIR)/"
-	cp tests/test_aqua.c tests/test_lyrics.c tests/test_media_linux.py tests/test_media_disconnect.py "$(DISTDIR)/tests/"
+	cp $(BIN) aqua.c $(HEADERS) Makefile README.md LICENSE "$(DISTDIR)/"
+	cp tests/test_aqua.c tests/test_library.c tests/test_lyrics.c tests/test_media_linux.py tests/test_media_disconnect.py "$(DISTDIR)/tests/"
 	tar czf "$(DISTTGZ)" -C dist "$(notdir $(DISTDIR))"
 	rm -rf "$(DISTDIR)"
 	@echo "built $(DISTTGZ)"
@@ -55,7 +61,7 @@ install: $(BIN)
 	cp $(BIN) $(PREFIX)/bin/$(BIN)
 
 clean:
-	rm -f aqua aqua.exe tests/test_aqua tests/test_lyrics
+	rm -f aqua aqua.exe tests/test_aqua tests/test_library tests/test_lyrics
 	rm -rf dist
 
 .PHONY: all test install dist clean

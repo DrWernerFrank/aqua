@@ -7,6 +7,8 @@
 
 # test binary
 /tests/test_aqua
+/tests/test_library
+/tests/test_lyrics
 
 # editor / local tooling
 .claude/

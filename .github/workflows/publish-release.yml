@@ -42,6 +42,8 @@ jobs:
           ./test_lyrics.exe
           gcc -std=c11 -Wall -Wextra tests/test_windows_keys.c -o test_windows_keys.exe -lgdi32 -lruntimeobject -lole32 -luuid
           ./test_windows_keys.exe
+          gcc -std=c11 -Wall -Wextra tests/test_library.c -o test_library.exe -lgdi32 -lruntimeobject -lole32 -luuid
+          ./test_library.exe
       - name: Package Windows bundle
         shell: pwsh
         env:
@@ -74,11 +76,17 @@ jobs:
           RELEASE_COMMIT: ${{ github.sha }}
         run: |
           cat > notes.md <<'EOF'
-          - Follow timed LRC and embedded lyrics with the current line highlighted.
-          - Import LRC files, customize lyrics shortcuts, and move songs to Trash.
-          - Open the guide from Settings, and quit from the startup guide.
-          - The Windows ZIP includes the Copilot-key provider setup; see windows-copilot-key/README.md.
+          - Drag songs, folders or .m3u8 playlists onto the window to add them. They are remembered.
+          - New Playlists tab: create, rename, delete and reorder playlists, saved as ordinary .m3u8 files. Press `a` on any song to add it.
+          - Any number of music folders, added and removed in Settings while the music plays.
+          - Favorites (`f`), play this next (`Shift-N`), sorting (`o`), go to the playing song (`.`), rescan (`Shift-R`), and resume where you left off.
+          - The lyrics hint appears only when the playing song has lyrics.
+          - Next/previous stay in the list a song was started from, and no longer jump to the wrong song after switching tabs.
+          - Songs with very long non-Latin file paths are no longer skipped on Windows. Searches and playlist names can be typed in any language.
+          - Faster startup, first scan, song changes and quitting.
+
+          **Windows Copilot key:** the Windows ZIP includes the provider that makes the Copilot key open aqua. Run install-windows.ps1, then follow windows-copilot-key/README.md. It needs the Windows SDK and trusting a certificate once. If you already set it up, just update aqua: the key keeps working.
 
           Both platforms require ffplay and ffprobe on PATH. The Linux x86-64 build requires glibc 2.35 or newer.
           EOF
-          gh release create "$RELEASE_VERSION" release/* --target "$RELEASE_COMMIT" --title "$RELEASE_VERSION - Lyrics" --notes-file notes.md
+          gh release create "$RELEASE_VERSION" release/* --target "$RELEASE_COMMIT" --title "$RELEASE_VERSION - Playlists and drag & drop" --notes-file notes.md

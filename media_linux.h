@@ -81,7 +81,7 @@ static void media_method(GDBusConnection *connection, const char *sender, const 
     else if (strcmp(method, "Pause") == 0) { if (cur >= 0 && !paused) toggle_pause(); }
     else if (strcmp(method, "Play") == 0) { if (cur < 0) next_track(); else if (paused) toggle_pause(); }
     else if (strcmp(method, "PlayPause") == 0) { if (cur < 0) next_track(); else toggle_pause(); }
-    else if (strcmp(method, "Stop") == 0) { stop_child(); cur = -1; }
+    else if (strcmp(method, "Stop") == 0) { stop_child(); cur = q_last = -1; }
     else {
         media_bus.method_error(invocation, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method");
         return;
