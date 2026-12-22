@@ -5,7 +5,8 @@
 param(
     [string]$AquaExe  = (Join-Path $env:LOCALAPPDATA "Programs\aqua\aqua.exe"),
     [string]$MusicDir = (Join-Path $env:USERPROFILE "Music"),
-    [string]$IconPath = ""
+    [string]$IconPath = "",
+    [switch]$PackOnly       # build the package, but don't sign or install it
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,8 +14,14 @@ $here = $PSScriptRoot
 $out  = Join-Path $here "build"
 
 # --- locate tools ---
-$sdk = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Directory |
-    Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+# newest SDK version that has the tools; bin also holds x86, x64 and arm64
+# folders, and leftovers of older SDKs without them
+$sdk = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^\d+(\.\d+){3}$' -and
+                   (Test-Path "$($_.FullName)\x64\makeappx.exe") -and
+                   (Test-Path "$($_.FullName)\x64\signtool.exe") } |
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty FullName
+if (-not $sdk) { throw "makeappx and signtool not found (install the Windows SDK)" }
 $makeappx = Join-Path $sdk "x64\makeappx.exe"
 $signtool = Join-Path $sdk "x64\signtool.exe"
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -63,6 +70,7 @@ Copy-Item (Join-Path $here "AppxManifest.xml") "$pkg\AppxManifest.xml"
 $msix = Join-Path $out "aqua.msix"
 & $makeappx pack /d $pkg /p $msix /o
 if ($LASTEXITCODE -ne 0) { throw "makeappx failed" }
+if ($PackOnly) { "packed: $msix"; return }
 
 # --- sign; reuse an existing unexpired cert for this subject if present ---
 # The subject must match the manifest's Publisher (CN=aqua-player).

@@ -52,6 +52,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path bundle/windows-copilot-key | Out-Null
           Copy-Item aqua.exe, aqua.ico, install-windows.ps1, README.md, LICENSE bundle/
           Copy-Item windows-copilot-key/AppxManifest.xml, windows-copilot-key/build.ps1, windows-copilot-key/launcher.cs, windows-copilot-key/README.md, windows-copilot-key/RELEASE-SETUP.txt bundle/windows-copilot-key/
+          # the provider must build from exactly what is in the bundle
+          Copy-Item bundle check -Recurse
+          powershell -NoProfile -ExecutionPolicy Bypass -File check/windows-copilot-key/build.ps1 -AquaExe "$PWD\check\aqua.exe" -PackOnly
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path check/windows-copilot-key/build/aqua.msix)) { throw "the Copilot key provider does not build" }
           Compress-Archive -Path bundle/* -DestinationPath "aqua-$env:RELEASE_VERSION-windows.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -84,6 +88,7 @@ jobs:
           - Next/previous stay in the list a song was started from, and no longer jump to the wrong song after switching tabs.
           - Songs with very long non-Latin file paths are no longer skipped on Windows. Searches and playlist names can be typed in any language.
           - Faster startup, first scan, song changes and quitting.
+          - v1.8.1 fixes the Copilot key setup script, which could fail with "required tool not found" although the Windows SDK was installed. The player is the same as in v1.8.0.
 
           **Windows Copilot key:** the Windows ZIP includes the provider that makes the Copilot key open aqua. Run install-windows.ps1, then follow windows-copilot-key/README.md. It needs the Windows SDK and trusting a certificate once. If you already set it up, just update aqua: the key keeps working.
 
