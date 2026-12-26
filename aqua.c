@@ -52,6 +52,9 @@
 #define PLAT_SCOPE_MS 4
 #else
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE     /* or _POSIX_C_SOURCE hides half of the system headers */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -119,6 +122,7 @@ enum {
 typedef struct {
     char *path;     /* full path passed to ffplay (relative to scan dir) */
     char *folder;   /* parent folder name (album fallback), interned */
+    char *dir;      /* its whole path: what the Folders tab groups by */
     long  mtime;    /* file modification time, for cache validation */
     double dur;     /* seconds, -1 if unknown */
     /* metadata from tags (NULL when absent) */
@@ -137,7 +141,8 @@ enum { TF_FOLDER = 1,           /* found in one of the music folders */
        TF_ADDED  = 2,           /* dropped onto the player */
        TF_FAV    = 4,           /* in the Favorites playlist */
        TF_GONE   = 8,           /* the file is not there (deleted, drive unplugged) */
-       TF_SEEN   = 16,          /* scratch bit for library_scan() */
+       TF_SEEN   = 16,          /* scratch bit for library_scan() and build_queue() */
+       TF_DROPPED = 32,         /* taken out of the queue by hand */
        TF_LIB    = TF_FOLDER | TF_ADDED };
 
 static Track *tracks = NULL;
@@ -182,9 +187,17 @@ static int on_track_list(void) { return tab <= TAB_PLAYLISTS && !on_album_list()
 
 /* the string a track is grouped by in browse tab `bt` */
 static const char *browse_key(const Track *t, int bt) {
-    if (bt == TAB_FOLDERS) return t->folder;   /* parent directory name */
+    if (bt == TAB_FOLDERS) return t->dir;
     if (bt == TAB_ARTISTS) return (t->artist && *t->artist) ? t->artist : "(unknown)";
     return t->group;   /* albums (album tag, else folder) */
+}
+
+/* what a group is called on screen: folders are keyed by their whole path */
+static const char *group_label(const char *key) {
+    if (tab != TAB_FOLDERS) return key;
+    const char *end = key;
+    for (const char *p = key; *p; p++) if (*p == '/' || *p == '\\') end = p + 1;
+    return end;
 }
 
 /* label for the active browse tab */
@@ -221,7 +234,7 @@ enum { SET_ACCENT, SET_BG, SET_TEXT,          /* colour rows: index col[] */
        SET_SC_STYLE, SET_SC_FPS, SET_SC_DELAY,
        SET_SC_XYVIEW, SET_SC_SMOOTH,
        SET_SC_COLX, SET_SC_COLY,                             /* colour rows: col[3], col[4] */
-       SET_FADEIN, SET_FADEOUT, SET_KEYBINDS,
+       SET_CROSSFADE, SET_KEYBINDS,
        SET_GUIDE, SET_RESET, SET_COUNT };
 static const char *const set_names[SET_COUNT] = {
     "Accent color", "Background color", "Text color",
@@ -231,7 +244,7 @@ static const char *const set_names[SET_COUNT] = {
     "Scope style", "Scope frame rate", "Scope sync delay",
     "Scope X-Y view", "Scope X-Y smoothing",
     "Scope X color (left)", "Scope Y color (right)",
-    "Fade in", "Fade out", "Custom keybinds",
+    "Crossfade", "Custom keybinds",
     "Guide", "Reset all settings"
 };
 typedef struct {
@@ -272,19 +285,19 @@ enum {
     KB_PLAY, KB_NEXT, KB_PREV, KB_SEEKF, KB_SEEKB,
     KB_UP, KB_DOWN, KB_SHUFFLE, KB_REPEAT, KB_SEARCH, KB_QUIT,
     KB_VOLUP, KB_VOLDN, KB_LYRICS, KB_IMPORT,
-    KB_ADDTO, KB_FAV, KB_PLAYNEXT, KB_COUNT        /* new actions go last: the settings file stores the number */
+    KB_ADDTO, KB_FAV, KB_PLAYNEXT, KB_QUEUE, KB_COUNT        /* new actions go last: the settings file stores the number */
 };
 static const char *const kb_names[KB_COUNT] = {
     "Play / pause", "Next track", "Previous track",
     "Seek forward", "Seek back", "Move up", "Move down",
     "Shuffle", "Repeat", "Search", "Quit",
     "Volume up", "Volume down", "Show lyrics", "Import lyrics",
-    "Add to playlist", "Favorite", "Play this next"
+    "Add to playlist", "Favorite", "Play this next", "Show the queue"
 };
 static const int kb_def[KB_COUNT] = {
     ' ', 'n', 'b', KEY_RIGHT, KEY_LEFT,
     KEY_UP, KEY_DOWN, 's', 'r', '/', 'q', '+', '-', 'l', 'i',
-    'a', 'f', 'N'
+    'a', 'f', 'N', 'u'
 };
 static int kb_key[KB_COUNT];
 static int kb_open = 0;                  /* 1 = the keybind editor is showing */
@@ -296,12 +309,22 @@ static int kb_capture = 0;               /* 1 = waiting for the next key press *
  * system volume. On Linux ffplay runs the fade in its own filter chain (see
  * fade_filter); on Windows aqua ramps the Core Audio session volume (see
  * fade_tick). Neither restarts the stream or touches another application. */
-static double fade_in  = 0.0;
-static double fade_out = 0.0;
+/* crossfade: the next track starts this many seconds before the end, and the
+ * old ffplay (the "tail") plays out underneath it */
+static int xfade = 0;
+static int crossing = 0;                 /* 1 while starting a track over a tail */
+static const int xfade_opts[] = { 0, 1, 2, 3, 5, 8, 10 };
+static int queue_open = 0, qsel = 0;     /* the queue page */
+
+static double fade_in_len(void) { return crossing ? xfade : 0; }
+/* only a track that gets crossfaded fades out at its end */
+static int has_next(void);
+static double fade_out_len(double dur) { return xfade > 0 && dur >= 2.0 * xfade && has_next() ? xfade : 0; }
 #ifdef _WIN32
 static double fade_mult = 1.0;           /* current fade level, 0..1 */
 static int    fade_in_active = 0;        /* this track started with a fade-in */
 static double fade_start_pos = 0;        /* track position the fade-in began at */
+static double fade_in_span = 0;          /* its length */
 #endif
 
 static void kb_defaults(void) {
@@ -416,12 +439,10 @@ static int set_row(void) {
     if (!nset) settings_rows();
     return set_vis[setsel < nset ? setsel : nset - 1];
 }
-static int  editing = 0;                 /* 1 colour code, 2 music folder, 3 fade seconds */
+static int  editing = 0;                 /* 1 colour code, 2 music folder */
 static char ebuf[12] = "";               /* the code being typed */
 static int  elen = 0;
 static char eprev[12] = "";              /* colour to restore if editing is cancelled */
-static char fbuf[16] = "";               /* the fade length being typed, in seconds */
-static int  flen = 0;
 static const char *set_msg = "";         /* feedback for the last change */
 static int  force_full = 0;              /* colours changed: repaint every line */
 static char settings_file[PATH_MAX];
@@ -476,20 +497,6 @@ static int set_color(Color *c, const char *code) {
 
 static const int seek_opts[] = { 5, 10, 15, 30, 60 };
 static const int vol_opts[]  = { 1, 2, 5, 10 };
-static const double fade_opts[] = { 0, 1, 2, 3, 5, 8, 10, 15, 20, 30 };
-
-/* step a fade length through the presets; a typed value between two presets
- * moves to the next one in the chosen direction */
-static double cycle_fade(double v, int dir) {
-    int n = (int)(sizeof fade_opts / sizeof fade_opts[0]);
-    int i = 0;
-    while (i < n && fade_opts[i] < v - 1e-9) i++;
-    if (i < n && fade_opts[i] <= v + 1e-9)
-        return fade_opts[(i + dir + n) % n];
-    if (dir > 0) return i < n ? fade_opts[i] : fade_opts[n - 1];
-    return i > 0 ? fade_opts[i - 1] : fade_opts[0];
-}
-
 /* oscilloscope tab (see "oscilloscope" below) */
 static const char *const sc_mode_names[] = { "Wave", "Stereo", "X-Y" };
 static const int sc_span_opts[]  = { 10, 20, 50, 100, 200 };      /* ms across the screen */
@@ -570,8 +577,7 @@ static void load_settings(void) {
         else if (!strcmp(ln, "scxyview"))   sc_xyview = (n != 0);
         else if (!strcmp(ln, "shuffle"))    shuffle = (n != 0);
         else if (!strcmp(ln, "repeat"))     { if (n >= 0 && n < 3) repeat = n; }
-        else if (!strcmp(ln, "fadein"))     { fade_in  = atof(v); if (fade_in  < 0) fade_in  = 0; if (fade_in  > 60) fade_in  = 60; }
-        else if (!strcmp(ln, "fadeout"))    { fade_out = atof(v); if (fade_out < 0) fade_out = 0; if (fade_out > 60) fade_out = 60; }
+        else if (!strcmp(ln, "crossfade"))  xfade = cycle_opt(xfade_opts, 7, n, 0);
         else if (!strncmp(ln, "bind_", 5))  {
             int i = atoi(ln + 5);
             if (i >= 0 && i < KB_COUNT && n > 0) kb_key[i] = n;
@@ -590,7 +596,7 @@ static void save_settings(void) {
     fprintf(f, "scope=%d\nscmode=%d\nscspan=%d\nscgain=%d\nsctrig=%d\nscstyle=%d\nscfps=%d\nscdelay=%d\n",
             scope_on, sc_mode, sc_span, sc_gain, sc_trig, sc_blocks, sc_fps, sc_delay);
     fprintf(f, "sccolx=%s\nsccoly=%s\nscsmooth=%d\nscxyview=%d\n", col[3].code, col[4].code, sc_smooth, sc_xyview);
-    fprintf(f, "fadein=%.2f\nfadeout=%.2f\n", fade_in, fade_out);
+    fprintf(f, "crossfade=%d\n", xfade);
     for (int i = 0; i < KB_COUNT; i++) fprintf(f, "bind_%d=%d\n", i, kb_key[i]);
     fprintf(f, "sort=%d\n", track_sort);
     if (last_path[0]) fprintf(f, "last=%s\nlastpos=%.1f\n", last_path, last_pos);
@@ -617,8 +623,7 @@ static void setting_step(int dir) {
         case SET_SC_DELAY: sc_delay = cycle_opt(sc_delay_opts, 6, sc_delay, dir); break;
         case SET_SC_SMOOTH: sc_smooth = (sc_smooth + dir + 4) % 4; break;
         case SET_SC_XYVIEW: sc_xyview = !sc_xyview; break;
-        case SET_FADEIN:   fade_in  = cycle_fade(fade_in,  dir); break;
-        case SET_FADEOUT:  fade_out = cycle_fade(fade_out, dir); break;
+        case SET_CROSSFADE: xfade = cycle_opt(xfade_opts, 7, xfade, dir); break;
         default: return;
     }
     set_msg = "saved";
@@ -629,7 +634,7 @@ static void settings_reset(void) {
     for (int i = 0; i < 5; i++) set_color(&col[i], col[i].def);
     seek_step = 5; vol_step = 5; start_tab = TAB_TRACKS;
     sc_mode = 0; sc_span = 50; sc_gain = 0; sc_trig = 1; sc_blocks = 0; sc_fps = 30; sc_delay = 200; sc_smooth = 3; sc_xyview = 1;
-    fade_in = fade_out = 0; kb_defaults(); kb_open = 0; kb_capture = 0;
+    xfade = 0; kb_defaults(); kb_open = 0; kb_capture = 0;
     scope_on = 0; settings_rows();           /* experimental features go back to off */
     set_msg = "all settings reset";
     save_settings();
@@ -774,6 +779,9 @@ static int q_loose = 0;      /* 1 = the song was picked from a search, which isn
 #define MAX_UPNEXT 256
 static int upnext[MAX_UPNEXT];   /* "play this next": played before the queue goes on */
 static int nupnext = 0;
+/* shortcut: once edited by hand the queue stops following its list, until a
+ * song is picked from a list again or shuffle is toggled */
+static int q_edited = 0;
 
 /* playback clock (seconds, monotonic) */
 static double t_start_sec = 0;
@@ -1283,10 +1291,11 @@ static int add_track(const char *path, long mtime) {
     char *slash = last_sep(pbuf);                /* strip filename */
     if (slash) {
         *slash = '\0';
+        t->dir = intern(pbuf);
         char *par = last_sep(pbuf);              /* parent dir basename */
         t->folder = intern(par ? par + 1 : pbuf);
     } else {
-        t->folder = intern("");
+        t->folder = t->dir = intern("");
     }
 
     t->mtime = mtime;
@@ -1931,7 +1940,7 @@ static void term_raw(void) {
 static void term_restore(void) {
 #ifdef _WIN32
     if (col[SET_BG].sgr[0]) printf("\033[0m\033[2J\033[H");   /* don't leave our background behind */
-    printf("\033[?25h\033[0m\r\n");  /* show cursor */
+    printf("\033[?7h\033[?25h\033[0m\r\n");  /* show cursor */
     fflush(stdout);
     if (hOut != INVALID_HANDLE_VALUE) SetConsoleMode(hOut, orig_out_mode);
     if (hIn  != INVALID_HANDLE_VALUE) SetConsoleMode(hIn,  orig_in_mode);
@@ -1940,7 +1949,7 @@ static void term_restore(void) {
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
     printf("\033[?2004l");
     if (col[SET_BG].sgr[0]) printf("\033[0m\033[2J\033[H");   /* don't leave our background behind */
-    printf("\033[?25h\033[0m\n");  /* show cursor */
+    printf("\033[?7h\033[?25h\033[0m\n");  /* show cursor */
     fflush(stdout);
 #endif
 }
@@ -2117,23 +2126,41 @@ static void sync_volume(void) {
     if (now_sec() - vol_sync_t0 > 5.0) vol_sync = 0;   /* no audio session: give up */
 }
 
+static HANDLE tail_h = NULL;             /* the track being crossfaded out */
+static DWORD  tail_pid = 0;
+static double tail_end = 0;
+
+static void stop_tail(void) {
+    if (!tail_h) return;
+    TerminateProcess(tail_h, 0);
+    WaitForSingleObject(tail_h, 2000);
+    CloseHandle(tail_h);
+    tail_h = NULL;
+}
+
 /* Ramp the live session volume for a fade-in / fade-out. Runs every loop
  * tick; it only touches the audio session when the level actually changes. */
 static void fade_tick(void) {
+    if (tail_h) {
+        double left = tail_end - now_sec(), m = left / xfade;
+        if (left <= -0.5) stop_tail();
+        else session_volume_op(tail_pid, 1, (float)(volume / 100.0 * (m < 0 ? 0 : m > 1 ? 1 : m)), NULL);
+    }
     if (cur < 0 || !child_h) { fade_mult = 1.0; fade_in_active = 0; return; }
     double el = elapsed();
     double m = 1.0;
-    if (fade_in_active && fade_in > 0) {
+    if (fade_in_active) {
         double t = el - fade_start_pos;
         if (t < 0) t = 0;
-        if (t < fade_in) m = t / fade_in;
+        if (t < fade_in_span) m = t / fade_in_span;
         else fade_in_active = 0;
     }
     double dur = tracks[cur].dur;
-    if (fade_out > 0 && dur > 0) {
+    double out = fade_out_len(dur);
+    if (out > 0) {
         double rem = dur - el;
-        if (rem < fade_out) {
-            double f = rem / fade_out;
+        if (rem < out) {
+            double f = rem / out;
             if (f < 0) f = 0;
             if (f < m) m = f;
         }
@@ -2159,17 +2186,18 @@ static void fade_tick(void) {
 static void fade_filter(char *buf, size_t n, double startpos, double dur) {
     size_t o = 0;
     buf[0] = '\0';
-    if (fade_in > 0 && startpos <= 0.0) {
-        int w = snprintf(buf, n, "afade=t=in:st=0:d=%.2f", fade_in);
+    double in = fade_in_len(), out = fade_out_len(dur);
+    if (in > 0 && startpos <= 0.0) {
+        int w = snprintf(buf, n, "afade=t=in:st=0:d=%.2f", in);
         if (w < 0) return;
         if ((size_t)w >= n) return;          /* truncated: nothing to append to */
         o = (size_t)w;
     }
-    if (fade_out > 0 && dur > 0) {
+    if (out > 0 && dur > 0) {
         double rem = dur - (startpos > 0 ? startpos : 0);
         if (rem > 0.05) {
-            double st = rem - fade_out;
-            double d  = fade_out;
+            double st = rem - out;
+            double d  = out;
             if (st < 0) st = 0;
             if (d > rem) d = rem;
             int w = snprintf(buf + o, n - o, "%safade=t=out:st=%.2f:d=%.2f",
@@ -2181,7 +2209,19 @@ static void fade_filter(char *buf, size_t n, double startpos, double dur) {
 #endif
 
 /* ---- child control ---- */
+#ifndef _WIN32
+static pid_t tail = -1;                  /* the track being crossfaded out */
+
+static void stop_tail(void) {
+    if (tail <= 0) return;
+    kill(tail, SIGTERM);
+    waitpid(tail, NULL, 0);
+    tail = -1;
+}
+#endif
+
 static void stop_child(void) {
+    stop_tail();
 #ifdef _WIN32
     if (child_h) {
         intentional = 1;
@@ -2302,7 +2342,8 @@ static void play_track(int idx, double startpos) {
     t_start_sec = now_sec();
     paused = 0;
 #ifdef _WIN32
-    fade_in_active = (fade_in > 0 && startpos <= 0.0);
+    fade_in_span = fade_in_len();
+    fade_in_active = (fade_in_span > 0 && startpos <= 0.0);
     fade_start_pos = startpos > 0 ? startpos : 0;
     fade_mult = fade_in_active ? 0.0 : 1.0;
 #else
@@ -2318,12 +2359,14 @@ static void play_track(int idx, double startpos) {
 }
 
 static void toggle_pause(void) {
+    stop_tail();                         /* not worth pausing a fading tail */
 #ifdef _WIN32
     if (!child_h) return;
     if (paused) {
         t_start_sec = now_sec();
         resume_process(child_pid);
         paused = 0;
+        request_vol_sync();      /* a stream started paused has no level yet */
     } else {
         base_elapsed = elapsed();
         suspend_process(child_pid);
@@ -2387,7 +2430,7 @@ static int cmp_by_trackno(const Track *ta, const Track *tb) {
 /* What a list of tracks is made of: the tab, the album/folder/artist/playlist
  * opened in it, and the search. The visible list has one and so has the play
  * queue, which is why browsing around doesn't disturb what plays next. */
-typedef struct { int tab, in; char key[1024], query[sizeof query]; } ListSrc;
+typedef struct { int tab, in; char key[PATH_MAX], query[sizeof query]; } ListSrc;
 static ListSrc view_src, queue_src;
 
 enum { BY_TITLE, BY_ARTIST, BY_NEWEST, BY_LENGTH, BY_TRACKNO, BY_ALBUM, BY_FILENAME };
@@ -2471,21 +2514,62 @@ static int queue_pos(int track) {
     return -1;
 }
 
+static ListSrc built_src;                /* what the queue was last filled from */
+static int built_shuffle = 0;
+
+/* the next build deals the queue from scratch */
+static void queue_fresh(void) { q_edited = 0; built_src.tab = -1; }
+
 /* fill the queue from queue_src; files that aren't there are skipped. With
- * shuffle on, the current track goes first so every other one follows it. */
+ * shuffle on, the current track goes first so every other one follows it. A
+ * shuffled or hand-edited queue of the same list keeps its order and what was
+ * taken out of it; only new songs are added, among those still to come. */
 static void build_queue(void) {
     lists_reserve();
-    int n = collect(&queue_src, queue);
+    int same_list = built_src.tab == queue_src.tab && built_src.in == queue_src.in && !strcmp(built_src.key, queue_src.key);
+    int same = same_list && built_shuffle == shuffle && !strcmp(built_src.query, queue_src.query);
+    int keep = same && (shuffle || q_edited), old_n = nqueue;
+    built_src = queue_src;
+    built_shuffle = shuffle;
+    int *old = xmalloc((size_t)(old_n + 1) * sizeof *old);
+    memcpy(old, queue, (size_t)old_n * sizeof *old);
+    int was = -1;                                    /* where the last song was */
+    for (int i = 0; i < old_n; i++) if (old[i] == q_last) was = i;
+    if (!same_list) for (int i = 0; i < ntracks; i++) tracks[i].flags &= ~TF_DROPPED;   /* leaving a search keeps them */
+
+    int *got = xmalloc((size_t)(ntracks + 1) * sizeof *got), n = collect(&queue_src, got);
     nqueue = 0;
+    for (int i = 0; i < ntracks; i++) tracks[i].flags &= ~TF_SEEN;
     for (int i = 0; i < n; i++)
-        if (!(tracks[queue[i]].flags & TF_GONE)) queue[nqueue++] = queue[i];
-    if (!shuffle) return;
-    for (int i = nqueue - 1; i > 0; i--) {               /* Fisher-Yates */
-        int j = rand() % (i + 1);
-        int tmp = queue[i]; queue[i] = queue[j]; queue[j] = tmp;
+        if (!(tracks[got[i]].flags & (TF_GONE | TF_DROPPED))) tracks[got[i]].flags |= TF_SEEN;
+    if (keep)
+        for (int i = 0; i < old_n; i++)
+            if (tracks[old[i]].flags & TF_SEEN) { queue[nqueue++] = old[i]; tracks[old[i]].flags &= ~TF_SEEN; }
+    int kept = nqueue;
+    for (int i = 0; i < n; i++)
+        if (tracks[got[i]].flags & TF_SEEN) { queue[nqueue++] = got[i]; tracks[got[i]].flags &= ~TF_SEEN; }
+    free(got);
+
+    if (shuffle && !keep) {
+        for (int i = nqueue - 1; i > 0; i--) {           /* Fisher-Yates */
+            int j = rand() % (i + 1);
+            int tmp = queue[i]; queue[i] = queue[j]; queue[j] = tmp;
+        }
+        int p = queue_pos(q_last);
+        if (p > 0) { int tmp = queue[0]; queue[0] = queue[p]; queue[p] = tmp; }
+    } else if (shuffle) {                                /* slip the new songs in */
+        int from = queue_pos(q_last) + 1;
+        for (int i = kept > from ? kept : from; i < nqueue; i++) {
+            int j = from + rand() % (i - from + 1);
+            int tmp = queue[i]; queue[i] = queue[j]; queue[j] = tmp;
+        }
     }
-    int p = queue_pos(q_last);
-    if (p > 0) { int tmp = queue[0]; queue[0] = queue[p]; queue[p] = tmp; }
+    /* the last song left the list: go on from the one before it */
+    if (same && was >= 0 && queue_pos(q_last) < 0) {
+        q_last = -1;
+        while (--was >= 0 && q_last < 0) if (queue_pos(old[was]) >= 0) q_last = old[was];
+    }
+    free(old);
 }
 
 /* rebuild the visible track list. While nothing plays it is also the queue;
@@ -2502,6 +2586,7 @@ static void rebuild_view(void) {
     if (sel >= nview) sel = nview ? nview - 1 : 0;
     if (sel < 0) sel = 0;
 
+    if (q_edited) return;
     int same = queue_src.tab == view_src.tab && queue_src.in == view_src.in && !strcmp(queue_src.key, view_src.key);
     if (cur >= 0 && !same && !(q_loose && on_track_list() && nview)) return;
     if (same && shuffle && nqueue && !strcmp(queue_src.query, view_src.query)) return;   /* don't deal again */
@@ -2511,8 +2596,10 @@ static void rebuild_view(void) {
 
 /* the distinct names in the current browse tab, sorted, with counts */
 static int cmp_group_idx(const void *a, const void *b) {
-    return strcasecmp(browse_key(&tracks[*(const int *)a], tab),
-                      browse_key(&tracks[*(const int *)b], tab));
+    const char *x = browse_key(&tracks[*(const int *)a], tab),
+               *y = browse_key(&tracks[*(const int *)b], tab);
+    int c = strcasecmp(group_label(x), group_label(y));   /* folders: by name, then by path */
+    return c ? c : strcasecmp(x, y);
 }
 static void build_albums(void) {
     lists_reserve();
@@ -2536,7 +2623,7 @@ static void build_albums(void) {
 static void rebuild_albums_view(void) {
     nalview = 0;
     for (int i = 0; i < nalbums; i++)
-        if (ci_contains(albums[i], query)) alview[nalview++] = i;
+        if (ci_contains(group_label(albums[i]), query)) alview[nalview++] = i;
     if (alsel >= nalview) alsel = nalview ? nalview - 1 : 0;
     if (alsel < 0) alsel = 0;
 }
@@ -2654,6 +2741,7 @@ static void play_selected(void) {
     last_pos = 0;                                         /* resuming is offered once */
     q_last = track;
     q_loose = query[0] != '\0';
+    queue_fresh();
     queue_src = view_src;
     build_queue();
     play_track(track, from);
@@ -2677,17 +2765,33 @@ static void play_queued(int pos) {
     play_and_follow(q_last);
 }
 
+static void queue_drop(int pos) {
+    memmove(queue + pos, queue + pos + 1, (size_t)(--nqueue - pos) * sizeof *queue);
+}
+
+/* a song played from "up next" has had its turn: keep the queue from playing
+ * it again, but leave it in the loop for repeat-all */
+static void queue_mark_played(int track) {
+    int at = queue_pos(q_last), p = queue_pos(track);
+    if (p <= at) return;
+    if (at < 0) { at = 0; q_last = track; }          /* nothing before it: the queue starts after it */
+    memmove(queue + at + 1, queue + at, (size_t)(p - at) * sizeof *queue);
+    queue[at] = track;
+    q_edited = 1; q_loose = 0;
+}
+
 static void next_track(void) {
     if (nupnext) {
         int track = upnext[0];
         memmove(upnext, upnext + 1, (size_t)--nupnext * sizeof *upnext);
+        queue_mark_played(track);
         play_and_follow(track);
         return;
     }
     if (nqueue == 0) { if (cur >= 0) { stop_child(); cur = -1; reader_open = 0; } return; }
     int pos = queue_pos(q_last) + 1;        /* not in the queue: start at 0 */
     if (pos >= nqueue) {
-        if (repeat == REP_OFF) { stop_child(); cur = -1; q_last = -1; reader_open = 0; return; }
+        if (repeat == REP_OFF) { stop_child(); cur = -1; q_last = -1; reader_open = 0; queue_fresh(); build_queue(); return; }
         pos = 0;
     }
     play_queued(pos);
@@ -2700,6 +2804,96 @@ static void prev_track(void) {
     if (cur < 0 || cur == q_last || pos < 0)              /* else: back from an "up next" song */
         pos = pos > 0 ? pos - 1 : (repeat != REP_OFF ? nqueue - 1 : 0);
     play_queued(pos);
+}
+
+/* the current track is over (or about to be): what comes after it */
+static void advance(void) {
+    if (repeat == REP_ONE && cur >= 0) play_track(cur, 0);
+    else next_track();
+}
+
+static int has_next(void) {
+    if (repeat == REP_ONE || nupnext) return 1;
+    return nqueue && (repeat != REP_OFF || queue_pos(q_last) + 1 < nqueue);
+}
+
+/* start the next track under the last `xfade` seconds of this one. Tracks of
+ * unknown length, or shorter than two crossfades, just follow each other. */
+static void crossfade_tick(void) {
+#ifdef _WIN32
+    if (tail_h && WaitForSingleObject(tail_h, 0) == WAIT_OBJECT_0) stop_tail();
+    if (!child_h) return;
+#else
+    if (tail > 0 && waitpid(tail, NULL, WNOHANG) == tail) tail = -1;
+    if (child <= 0) return;
+#endif
+    if (xfade <= 0 || cur < 0 || paused) return;
+    double dur = tracks[cur].dur, left = dur - elapsed();
+    if (dur < 2.0 * xfade || left > xfade || left <= 0 || !has_next()) return;
+    /* take the process away so that starting the next one doesn't stop it */
+#ifdef _WIN32
+    HANDLE old = child_h;
+    DWORD old_pid = child_pid;
+    child_h = NULL;
+    crossing = 1; advance(); crossing = 0;
+    tail_h = old; tail_pid = old_pid; tail_end = now_sec() + left;
+#else
+    pid_t old = child;
+    child = -1;
+    crossing = 1; advance(); crossing = 0;
+    tail = old;
+#endif
+}
+
+/* the queue page lists "up next" first, then what the queue has left; a song
+ * that is up next isn't listed a second time below */
+static int queue_from(void) { return queue_pos(q_last) + 1; }
+static int is_upnext(int track) {
+    for (int i = 0; i < nupnext; i++) if (upnext[i] == track) return 1;
+    return 0;
+}
+/* queue position of the i-th listed song below "up next", -1 past the end */
+static int queue_rest(int i) {
+    for (int p = queue_from(); p < nqueue; p++)
+        if (!is_upnext(queue[p]) && i-- == 0) return p;
+    return -1;
+}
+static int queue_len(void) {
+    int n = nupnext;
+    for (int p = queue_from(); p < nqueue; p++) n += !is_upnext(queue[p]);
+    return n;
+}
+static int queue_item(int i) { return i < nupnext ? upnext[i] : queue[queue_rest(i - nupnext)]; }
+
+static void upnext_remove(int i) {
+    memmove(upnext + i, upnext + i + 1, (size_t)(--nupnext - i) * sizeof *upnext);
+}
+
+/* x on the queue page: out of "up next" and out of the queue */
+static void queue_remove(int i) {
+    int p;
+    if (i < nupnext) {
+        p = queue_pos(upnext[i]);
+        upnext_remove(i);
+        if (p < 0 || queue[p] == q_last) return;     /* the playing song keeps its place */
+    } else p = queue_rest(i - nupnext);
+    tracks[queue[p]].flags |= TF_DROPPED;
+    queue_drop(p);
+    q_edited = 1; q_loose = 0;
+}
+
+/* Shift-J / Shift-K: move a song within "up next" or within the rest */
+static int queue_move(int i, int dir) {
+    int to = i + dir;
+    if (to < 0 || to >= queue_len() || (i < nupnext) != (to < nupnext)) return i;
+    int *a, *b;
+    if (i < nupnext) { a = &upnext[i]; b = &upnext[to]; }
+    else {
+        a = &queue[queue_rest(i - nupnext)]; b = &queue[queue_rest(to - nupnext)];
+        q_edited = 1; q_loose = 0;
+    }
+    int t = *a; *a = *b; *b = t;
+    return to;
 }
 
 /* "play this next": pressing it again takes the song back out */
@@ -2720,7 +2914,7 @@ static void toggle_upnext(int track) {
 }
 
 /* s: shuffle on/off. The queue is dealt again around the playing song. */
-static void toggle_shuffle(void) { shuffle = !shuffle; build_queue(); save_settings(); }
+static void toggle_shuffle(void) { shuffle = !shuffle; queue_fresh(); build_queue(); save_settings(); }
 static void cycle_repeat(void)   { repeat = (repeat + 1) % 3; save_settings(); }
 
 #include "library.h"
@@ -2855,6 +3049,11 @@ static void media_keys_release(void) {
     if (media_window) DestroyWindow(media_window);
     if (media_ro_initialized) RoUninitialize();
 }
+#elif defined(__APPLE__)
+/* shortcut: no media keys on macOS, needs an MPRemoteCommandCenter (Objective-C) backend */
+static void media_keys_init(void) { }
+static void media_keys_poll(void) { }
+static void media_keys_release(void) { }
 #else
 #include "media_linux.h"
 #endif
@@ -2865,7 +3064,9 @@ static void seek(double delta) {
     if (pos < 0) pos = 0;
     double dur = tracks[cur].dur;
     if (dur > 0 && pos > dur - 1) pos = dur - 1;
+    int was_paused = paused;
     play_track(cur, pos);
+    if (was_paused) toggle_pause();
 }
 
 /* ---- volume ----
@@ -3523,7 +3724,13 @@ static int trash_audio(const char *path) {
     return SUCCEEDED(hr) && !aborted && GetFileAttributesW(absolute)==INVALID_FILE_ATTRIBUTES;
 #else
     pid_t pid = fork();
+#ifdef __APPLE__
+    /* the path is an argument to the script, never part of its source */
+    if (!pid) { execlp("osascript","osascript","-e","on run argv","-e","set f to POSIX file (item 1 of argv)",
+                       "-e","tell application \"Finder\" to delete f","-e","end run",path,(char *)NULL); _exit(127); }
+#else
     if (!pid) { execlp("gio","gio","trash","--",path,(char *)NULL); _exit(127); }
+#endif
     int status;
     if (pid < 0) return 0;
     while (waitpid(pid,&status,0)<0) if (errno!=EINTR) return 0;
@@ -3611,6 +3818,10 @@ static void draw(void) {
     /* keep the active selection on screen */
     if (asel < scroll_top) scroll_top = asel;
     if (asel >= scroll_top + list_h) scroll_top = asel - list_h + 1;
+    int rows_in_list = pick_open ? npls + 1 : kb ? KB_COUNT : mf ? nfolders + 1
+                     : settings ? nset + 5 : acount;     /* settings: the hint lines under the rows */
+    if (scroll_top > rows_in_list - list_h)
+        scroll_top = rows_in_list - list_h;          /* a taller window fills up again */
     if (scroll_top < 0) scroll_top = 0;
 
     /* a resize changes geometry: repaint everything in place, no blanking */
@@ -3639,6 +3850,7 @@ static void draw(void) {
             "  Tab / Shift-Tab: browse tabs    /: search    O: sort    Shift-R: rescan folders",
             list_help, lyric_help,
             "  Delete: move the selected song to Trash (asks first)",
+            "  U: see the queue and reorder what is up next",
             "  In a playlist    X or Delete: take the song out    Shift-J / Shift-K: move it",
             "  Settings: more music folders, colors, keybinds",
             "", "  Press Enter or Esc to continue. ? opens this guide again."
@@ -3649,6 +3861,36 @@ static void draw(void) {
             flush_line(&del, row++, line);
         }
         while (row < rows) { line[0] = 0; flush_line(&del, row++, line); }
+        goto publish;
+    }
+
+    if (queue_open) {
+        if (rows > MAX_FRAME_LINES) rows = MAX_FRAME_LINES;
+        int n = queue_len(), page = rows > 2 ? rows - 2 : 1;
+        if (qsel >= n) qsel = n > 0 ? n - 1 : 0;
+        page_size = page;
+        int top = qsel >= page ? qsel - page + 1 : 0;
+        emit(line, sizeof line, 0, AQUA_B " Queue  " RESET GRAY "%d songs, %d up next" RESET, n, nupnext);
+        flush_line(&del, row++, line);
+        while (row < rows - 1) {
+            int i = top + row - 1;
+            line[0] = 0;
+            if (i < n) {
+                char title[1024], visual[2048], fitted[2048];
+                const char *name = disp_title(&tracks[queue_item(i)], title, sizeof title);
+                name = fit_text(visual_text(name, visual, sizeof visual), fitted, sizeof fitted, cols > 6 ? cols - 6 : 1);
+                emit(line, sizeof line, 0, "%s %s %s " RESET, i == qsel ? INVAQ : WHITE,
+                     i < nupnext ? "\xC2\xBB" : " ", name);
+            } else if (!n && row == 1)
+                emit(line, sizeof line, 0, "  " DGRAY "Nothing queued." RESET);
+            flush_line(&del, row++, line);
+        }
+        if (row < rows) {
+            char fitted[512];
+            emit(line, sizeof line, 0, GRAY "%s" RESET,
+                 fit_text("  Enter play   N up next   J/K move   x remove   Esc back", fitted, sizeof fitted, cols));
+            flush_line(&del, row++, line);
+        }
         goto publish;
     }
 
@@ -3760,10 +4002,6 @@ static void draw(void) {
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "Settings \xE2\x96\xB8 " AQUA "Keybinds" DGRAY "   %s" RESET,
             kb_capture ? "press a key (esc cancels)" : "Enter: change   Backspace: reset   Esc: back");
-    else if (settings && editing == 3)
-        lo = emit(line, sizeof line, 0,
-            "  " DGRAY "%s seconds: " WHITE "%s" AQUA "\xE2\x96\x88" RESET
-            DGRAY "   0 = off" RESET, set_row() == SET_FADEIN ? "Fade in" : "Fade out", fbuf);
     else if (settings && editing == 2) {              /* a long path: keep the end you are typing in view */
         int room = cols - 20;
         if (room < 10) room = 10;
@@ -3801,7 +4039,7 @@ static void draw(void) {
             DGRAY "   %d matches" RESET, query, acount);
     else if (in_album) {
         char album_text[1024];
-        const char *shown_album = visual_text(cur_album ? cur_album : "",
+        const char *shown_album = visual_text(cur_album ? group_label(cur_album) : "",
                                               album_text, sizeof album_text);
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "%s \xE2\x96\xB8 " AQUA "%s" DGRAY
@@ -3948,8 +4186,7 @@ static void draw(void) {
                 else if (id == SET_SC_DELAY)  snprintf(vbuf, sizeof vbuf, "%dms", sc_delay);
                 else if (id == SET_SC_SMOOTH) val = sc_smooth_names[sc_smooth];
                 else if (id == SET_SC_XYVIEW) val = sc_xyview_names[sc_xyview];
-                else if (id == SET_FADEIN)    { if (fade_in  > 0) snprintf(vbuf, sizeof vbuf, "%.1fs", fade_in);  else val = "off"; }
-                else if (id == SET_FADEOUT)   { if (fade_out > 0) snprintf(vbuf, sizeof vbuf, "%.1fs", fade_out); else val = "off"; }
+                else if (id == SET_CROSSFADE) { if (xfade > 0) snprintf(vbuf, sizeof vbuf, "%ds", xfade); else val = "off"; }
                 else if (id == SET_KEYBINDS)  val = "edit";
                 else if (id == SET_GUIDE)     val = "open";
                 if (id == SET_MUSIC) {               /* a path gets the rest of the line */
@@ -4026,7 +4263,7 @@ static void draw(void) {
             int ai = alview[r];
             const char *an = albums[ai];
             char album_text[1024];
-            const char *shown_album = visual_text(*an ? an : "(unknown)",
+            const char *shown_album = visual_text(*an ? group_label(an) : "(unknown)",
                                                   album_text, sizeof album_text);
             char cbuf[24];
             snprintf(cbuf, sizeof cbuf, "%d \xE2\x99\xAA", album_n[ai]);
@@ -4188,10 +4425,6 @@ static void draw(void) {
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "\xE2\x86\x91\xE2\x86\x93" GRAY " move  " DGRAY "\xE2\x86\xB5" GRAY " change key  "
             DGRAY "Backspace" GRAY " reset  " DGRAY "Esc" GRAY " back" RESET);
-    else if (settings && editing == 3)
-        lo = emit(line, sizeof line, 0,
-            "  " DGRAY "type seconds (0 = off)   " DGRAY "\xE2\x86\xB5" GRAY " apply  "
-            DGRAY "esc" GRAY " cancel" RESET);
     else if (settings && editing == 2)
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "type, paste or drop a folder   " DGRAY "\xE2\x86\xB5" GRAY " add it  "
@@ -4257,10 +4490,12 @@ static int latin_for_scan(const KEY_EVENT_RECORD *ke) {
         {0x20,'d'}, {0x21,'f'}, {0x22,'g'}, {0x23,'h'}, {0x24,'j'}, {0x25,'k'},
         {0x26,'l'}, {0x2C,'z'}, {0x2D,'x'}, {0x2E,'c'}, {0x2F,'v'}, {0x30,'b'},
         {0x31,'n'}, {0x32,'m'}, {0x35,'/'},
+        {0x02,'1'}, {0x03,'2'}, {0x04,'3'}, {0x05,'4'}, {0x06,'5'}, {0x07,'6'}, {0x08,'7'},
     };
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
         if (keys[i].sc != ke->wVirtualScanCode) continue;
         char ch = keys[i].ch;
+        if (ch == '/' && (ke->dwControlKeyState & SHIFT_PRESSED)) ch = '?';
         if (ch >= 'a' && ch <= 'z') {
             int shift = (ke->dwControlKeyState & SHIFT_PRESSED) != 0;
             if (shift) ch = (char)(ch - 'a' + 'A');
@@ -4530,7 +4765,7 @@ static void pick_start(int *list, int n) {       /* takes over `list` */
     free(pick_tracks);
     pick_tracks = list;
     npick = n;
-    if (!n) return;
+    if (!n) { notice("Nothing to add"); return; }
     int last = pl_find(pick_last);
     pick_open = 1;
     picksel = last >= 0 ? last : npls ? 0 : npls;
@@ -4562,8 +4797,16 @@ static void name_finish(void) {
     if (problem) { notice("%s", problem); return; }
     int p;
     if (why == NAME_RENAME) {
+        int playing = 0;
+        if (queue_src.tab == TAB_PLAYLISTS && queue_src.in && !strcmp(queue_src.key, pls[pl_target].name)) {
+            playing = 1;
+        }
         p = pl_rename(pl_target, name_buf);
         if (p < 0) { notice("Could not rename the playlist"); return; }
+        if (playing) {
+            snprintf(queue_src.key, sizeof queue_src.key, "%s", name_buf);
+            snprintf(built_src.key, sizeof built_src.key, "%s", name_buf);
+        }
         notice("Renamed to %s", name_buf);
     } else {
         p = pl_get(name_buf);
@@ -4650,6 +4893,7 @@ static void common_key(int k) {
             break;
         case 'R': library_rescan(); break;
         case '?': guide_open = 1; break;
+        case 'u': queue_open = 1; qsel = 0; force_full = 1; break;
         case '\t': switch_tab(tab_step(1)); break;
         case KEY_BTAB: switch_tab(tab_step(-1)); break;
         case '1': case '2': case '3': case '4': case '5': case '6': case '7':
@@ -4716,7 +4960,8 @@ static void keybinds_key(int k) {
             kb_assign(k);
             kb_capture = 0;
             save_settings();
-            set_msg = "key updated";
+            set_msg = k < 127 && strchr("xoceJKRAm.?1234567jkgGpL_=", k)
+                      ? "key updated - its old list command is now off" : "key updated";
         }
         return;
     }
@@ -4724,7 +4969,7 @@ static void keybinds_key(int k) {
     switch (k) {
         case '\r': case '\n': kb_capture = 1; set_msg = ""; break;
         case 127: case 8:
-            kb_key[kbsel] = kb_def[kbsel];
+            kb_assign(kb_def[kbsel]);        /* swaps, so two actions never share a key */
             save_settings();
             set_msg = "default restored";
             break;
@@ -4733,25 +4978,13 @@ static void keybinds_key(int k) {
     }
 }
 
-static void fade_key(int k) {                        /* typing a fade length in seconds */
-    if (k == 3) quit_aqua();
-    else if (k == 27) editing = 0;
-    else if (k == '\r' || k == '\n') {
-        editing = 0;
-        if (flen == 0) return;                       /* nothing typed: keep the fade */
-        double v = atof(fbuf);
-        if (v < 0) v = 0;
-        if (v > 60) v = 60;
-        if (set_row() == SET_FADEIN) fade_in = v;
-        else                         fade_out = v;
-        save_settings();
-        set_msg = v > 0 ? "fade saved" : "fade off";
-    } else if (k == 127 || k == 8 || (k >= '0' && k <= '9') || k == '.')
-        text_edit(fbuf, sizeof fbuf, &flen, k, 0);
-}
-
 static void color_key(int k) {                       /* typing a colour code (valid codes preview live) */
     Color *ec = row_color(set_row());
+    if (k == KEY_PASTE) {                            /* a pasted colour code */
+        for (const char *c = paste_buf; *c; c++)
+            if (*c > 32 && *c < 127) color_key(*c);
+        return;
+    }
     if (k == 3) { set_color(ec, eprev); quit_aqua(); }
     else if (k == 27) { editing = 0; set_color(ec, eprev); }
     else if (k == '\r' || k == '\n') {
@@ -4781,9 +5014,7 @@ static void settings_key(int k) {
                 snprintf(eprev, sizeof eprev, "%s", row_color(row)->code);
             } else if (row == SET_KEYBINDS) { kb_open = 1; kbsel = 0; kb_capture = 0; }
             else if (row == SET_GUIDE) guide_open = 1;
-            else if ((row == SET_FADEIN || row == SET_FADEOUT) && k != KEY_RIGHT) {
-                editing = 3; fbuf[0] = '\0'; flen = 0;           /* type the new length */
-            } else if (row == SET_RESET) { if (k != KEY_RIGHT) settings_reset(); }
+            else if (row == SET_RESET) { if (k != KEY_RIGHT) settings_reset(); }
             else setting_step(1);
             break;
         case KEY_LEFT: setting_step(-1); break;
@@ -4813,7 +5044,11 @@ static void search_key(int k) {
             break;
         case 27:
             if (!alist) { leave_search(); break; }
-            searching = 0; clear_query(); rebuild_albums_view();
+            {
+                const char *at = alsel < nalview ? albums[alview[alsel]] : NULL;
+                searching = 0; clear_query(); rebuild_albums_view();
+                if (at) select_album(at);
+            }
             break;
         case 3: quit_aqua(); break;
         default: if (text_edit(query, sizeof query, &qlen, k, 0)) apply_query();
@@ -4826,7 +5061,12 @@ static void album_list_key(int k) {
     switch (k) {
         case '\r': case '\n': case KEY_RIGHT: if (at >= 0) open_album(at); break;
         case '/': searching = 1; break;
-        case 27: if (query[0]) { clear_query(); rebuild_albums_view(); } break;
+        case 27:
+            if (query[0]) {
+                clear_query(); rebuild_albums_view();
+                if (at >= 0) select_album(albums[at]);
+            }
+            break;
         case 'a':
             if (at >= 0) {                           /* everything in it */
                 ListSrc s = { .tab = tab, .in = 1 };
@@ -4883,6 +5123,27 @@ static void track_list_key(int k) {
     common_key(k);
 }
 
+static void queue_key(int k) {
+    int n = queue_len();
+    if (move_key(k, &qsel, n, 1)) return;
+    if (qsel >= n) qsel = n > 0 ? n - 1 : 0;
+    switch (k) {
+        case '\r': case '\n':
+            if (qsel >= n) break;
+            if (qsel < nupnext) { int t = upnext[qsel]; upnext_remove(qsel); queue_mark_played(t); play_and_follow(t); }
+            else play_queued(queue_rest(qsel - nupnext));
+            qsel = 0;
+            break;
+        case 'x': case KEY_DELETE: if (qsel < n) queue_remove(qsel); break;
+        case 'N': if (qsel < n) toggle_upnext(queue_item(qsel)); break;
+        case 'J': case 'K': qsel = queue_move(qsel, k == 'J' ? 1 : -1); break;
+        case 27: case 'q': case 'u': queue_open = 0; force_full = 1; break;
+        case ' ': case 'p': case 'n': case 'b': case '-': case '_': case '+': case '=':
+        case 's': case 'r': case 3:
+            common_key(k); break;
+    }
+}
+
 static void reader_key(int k) {
     switch (k) {
         case KEY_UP: case 'k': reader_scroll(-1); break;
@@ -4894,7 +5155,8 @@ static void reader_key(int k) {
         case 27: case 'L': case 'l': reader_open = 0; force_full = 1; break;
         case KEY_LEFT: seek(-seek_step); break;
         case KEY_RIGHT: seek(seek_step); break;
-        case ' ': case 'p': case 'n': case 'b': case '-': case '+': case '=': case 'q': case 3:
+        case ' ': case 'p': case 'n': case 'b': case '-': case '_': case '+': case '=': case 'q': case 3:
+        case 's': case 'r':
             common_key(k); break;
     }
 }
@@ -4902,10 +5164,11 @@ static void reader_key(int k) {
 /* one key press, sent to whatever is on top */
 static void handle_key(int k) {
     if (k < 0) return;
-    if (k == KEY_PASTE && !typing_text()) {
+    if (k == KEY_PASTE && !typing_text() && !(tab == TAB_SETTINGS && editing == 1)) {
         if (kb_capture || pl_confirm || delete_target >= 0 || editing) return;
         if (guide_open) { guide_open = 0; save_settings(); }
         reader_open = 0;                             /* show what became of it */
+        queue_open = 0;
         handle_drop(paste_buf);
         force_full = 1;
         return;
@@ -4942,7 +5205,11 @@ static void handle_key(int k) {
         if (k == 'y' || k == 'Y') {
             char name[1024];
             snprintf(name, sizeof name, "%s", pls[pl_target].name);
-            if (pl_delete(pl_target)) notice("Deleted the playlist %s", name);
+            int playing = queue_src.tab == TAB_PLAYLISTS && queue_src.in && !strcmp(queue_src.key, name);
+            if (pl_delete(pl_target)) {
+                notice("Deleted the playlist %s", name);
+                if (playing) { memset(&queue_src, 0, sizeof queue_src); queue_fresh(); }  /* on to all tracks */
+            }
             else                      notice("Could not delete the playlist %s", name);
             refresh_lists(1);
         }
@@ -4955,6 +5222,7 @@ static void handle_key(int k) {
         return;
     }
     if (pick_open) {
+        k = kb_translate(k);
         if (move_key(k, &picksel, npls + 1, 1)) return;
         if (k == 3) quit_aqua();
         else if (k == 27 || k == 'q') pick_open = 0;
@@ -4962,12 +5230,12 @@ static void handle_key(int k) {
         else if (k == '\r' || k == '\n') pick_finish(picksel);
         return;
     }
+    if (queue_open) { queue_key(kb_translate(k)); return; }
     if (reader_open && has_lyrics()) { reader_key(kb_translate(k)); return; }
     if (kb_open) { keybinds_key(k); return; }
     if (searching) { search_key(k); return; }
     if (tab == TAB_SETTINGS && editing) {
-        if (editing == 3) fade_key(k);
-        else if (editing == 1) color_key(k);
+        if (editing == 1) color_key(k);
         else if (k == 3) quit_aqua();
         else if (k == 27) editing = 0;
         else if (k == '\r' || k == '\n') { editing = 0; folder_typed(); }
@@ -4992,7 +5260,8 @@ static int idle_ms(int probing, int animating) {
     /* fades and audio-session retries need a steady tick; otherwise only the
      * clock and the media keys are waiting */
     double dur = cur >= 0 ? tracks[cur].dur : 0;
-    if (vol_sync || fade_in_active || (cur >= 0 && !paused && fade_out > 0 && dur > 0 && dur - elapsed() < fade_out + 0.5))
+    if (vol_sync || fade_in_active || tail_h ||
+        (cur >= 0 && !paused && xfade > 0 && dur > 0 && dur - elapsed() < xfade + 0.5))
         return PLAT_MAX_IDLE_MS;
     return 100;
 #else
@@ -5071,7 +5340,7 @@ int main(int argc, char **argv) {
     volume_init();
     media_keys_init();
     term_raw();
-    printf("\033[2J");
+    printf("\033[?7l\033[2J");
     fflush(stdout);
 
     int last = last_path[0] ? path_find(last_path) : -1;
@@ -5093,11 +5362,9 @@ int main(int argc, char **argv) {
         media_keys_poll();
         /* reap a naturally-finished track -> advance */
         if (child_finished()) {
-            if (!intentional) {
-                if (repeat == REP_ONE && cur >= 0) play_track(cur, 0);
-                else next_track();
-            }
+            if (!intentional) advance();
         }
+        crossfade_tick();
 
         volume_tick();   /* live-volume retries, debounced restarts, fades */
         lyrics_tick();

@@ -54,9 +54,7 @@ Windows, — it shells out to **ffplay** for audio and uses
   *once* after you stop pressing the key (not once per key repeat), and a
   change made while paused is applied on resume
 - **Shuffle** and **repeat** (off / all / one)
-- **Fade in / fade out** — up to 60 s at the start and end of each track, on
-  both platforms (on Linux through ffplay's own `afade` filter, so nothing
-  restarts and no other application's volume is touched)
+- **Crossfade** - up to 10 s between tracks, on both platforms
 - **Custom keybinds** — every action can be moved to a key of your choosing,
   on both platforms; the built-in aliases keep working
 - **Search** across title, artist, album and filename
@@ -116,7 +114,7 @@ sudo apt install build-essential ffmpeg
 
 ```sh
 make                 # builds ./aqua
-make test            # runs the unit tests (fades, keybinds, settings)
+make test            # runs the unit tests (crossfade, keybinds, settings)
 make install         # installs to ~/.local/bin/aqua  (override PREFIX=...)
 make dist            # packages dist/aqua-<version>-linux-x86_64.tar.gz
 ```
@@ -138,6 +136,12 @@ tar tzf dist/aqua-v1.6.0-linux-x86_64.tar.gz
 The binary is built on the machine that runs `make dist`, so build the tarball
 on the oldest distribution you want it to run on (glibc is the only
 requirement; nothing else is linked).
+
+## macOS
+
+`brew install ffmpeg`, then `make && make install`. Delete moves files to the
+Trash through Finder. Media keys are not supported, and since there is no
+per-app volume backend, `-`/`+` restart the track at its position.
 
 ## Windows
 
@@ -237,6 +241,7 @@ rescans the folders for new and deleted files.
 | `a` / `Shift-A` | add the song / the whole list to a playlist (on an album, folder or artist: all of it) |
 | `f`            | favorite, or not any more |
 | `Shift-N`      | play this next (again: don't) |
+| `u`            | the queue: `Enter` play, `Shift-N` up next, `Shift-J`/`Shift-K` reorder, `x` take out of the queue |
 | `o`            | Tracks tab: sort by title / artist / newest file / length |
 | `.`            | go to the playing song |
 | `l` / `i`      | show lyrics / import an LRC file |
@@ -337,8 +342,7 @@ The last tab. `↑↓` pick a row, `Enter` changes it, `←`/`→` step option r
 | **Scope X-Y smoothing** | low-pass before drawing: off / light / medium / heavy |
 | **Scope X color (left)** | color code for the wave, the left channel in Stereo, and the newest part of the X-Y curve; `default` follows the accent |
 | **Scope Y color (right)** | color code for the right channel in Stereo and the X-Y tail; `default` follows the accent |
-| **Fade in** | `off`, or a length in seconds: the track comes up from silence when it starts (not after a seek). `Enter` then types a value (`0` = off, up to `60`; an empty field keeps the current one), `←`/`→` step through the presets 0/1/2/3/5/8/10/15/20/30 |
-| **Fade out** | `off`, or a length in seconds: the track goes down to silence over its last seconds, including after a seek |
+| **Crossfade** | `off`, or 1 / 2 / 3 / 5 / 8 / 10 seconds: the next track starts over the end of the current one. Tracks of unknown length or shorter than twice the setting are not crossfaded |
 | **Custom keybinds** | `Enter` opens the keybind editor |
 | **Reset all settings** | back to the defaults above (the music folders are kept) |
 
@@ -382,28 +386,17 @@ the search, next/prev go on in the list you are looking at - all tracks, or the
 album, folder or playlist you open - and from then on stay with that list.
 `Esc` puts the highlight on the playing song.
 
-### Fades
+### Crossfade
 
-Both platforms fade the track itself, never the system volume, so other
-applications keep their level and no extra process is involved.
-
-- **Windows** ramps the Core Audio session volume of the running `ffplay`
-  from a timer in aqua, which is why a fade there follows a seek too.
-- **Linux** passes an `-af` filter chain to `ffplay`
-  (`afade=t=in:st=0:d=…` and `afade=t=out:st=…:d=…`). ffplay resets filter
-  timestamps when it starts at a seek offset, so the fade-out is placed at
-  the length of the audio that remains: it always lands on the end of the
-  track, seek or no seek. A fade-in only plays when the track starts from the
-  beginning. Tracks whose length `ffprobe` could not read get a fade-in only.
-
-Fades take effect on the next track (or the next seek); changing them never
-interrupts what is playing.
+The next track starts in its own `ffplay` while the current one fades out; the
+system volume is never touched. **Linux** passes `afade` filters to `ffplay`,
+**Windows** ramps the Core Audio session volume of each process.
 
 ## How it works
 
 - Playback is an `ffplay -nodisp -autoexit` child process. Pause suspends it
   (`SIGSTOP`/`SIGCONT` on Linux, thread suspend/resume on Windows);
-  next/seek replace it. Fades are handed to that same process (a filter chain
+  next/seek replace it. The crossfade is handed to `ffplay` (a filter chain
   on Linux, a volume ramp on Windows), so they never add a second decoder.
   `Ctrl-C` and terminal close quit through the normal
   exit path: ffplay is stopped, the metadata cache is written, and the

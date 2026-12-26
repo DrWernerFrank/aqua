@@ -104,17 +104,22 @@ static GVariant *media_property(GDBusConnection *connection, const char *sender,
     if (strcmp(property, "SupportedUriSchemes") == 0 || strcmp(property, "SupportedMimeTypes") == 0)
         return media_bus.variant_strv(NULL, 0);
     if (strcmp(property, "Metadata") == 0) {
-        GVariant *entries[2];
+        GVariant *entries[3];
         size_t count = 0;
         if (cur >= 0) {
             char track_id[80];
             snprintf(track_id, sizeof track_id, "/org/mpris/MediaPlayer2/Track/%d", cur);
             entries[count++] = media_bus.variant_entry(media_bus.variant_string("mpris:trackid"),
                 media_bus.variant_wrap(media_bus.variant_object_path(track_id)));
-            const char *title = tracks[cur].title ? tracks[cur].title : tracks[cur].path;
+            char name[1024];
+            const char *title = disp_title(&tracks[cur], name, sizeof name);
             if (!media_bus.utf8_validate(title, -1, NULL)) title = "Unknown track";
             entries[count++] = media_bus.variant_entry(media_bus.variant_string("xesam:title"),
                 media_bus.variant_wrap(media_bus.variant_string(title)));
+            const char *artist = tracks[cur].artist;
+            if (artist && *artist && media_bus.utf8_validate(artist, -1, NULL))
+                entries[count++] = media_bus.variant_entry(media_bus.variant_string("xesam:artist"),
+                    media_bus.variant_wrap(media_bus.variant_strv(&artist, 1)));
         }
         return media_bus.variant_array(media_bus.dict_type, entries, count);
     }

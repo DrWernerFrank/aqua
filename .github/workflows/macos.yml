@@ -1,0 +1,12 @@
+name: macOS build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install ffmpeg
+      - run: make test all

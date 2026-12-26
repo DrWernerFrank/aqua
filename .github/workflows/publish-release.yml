@@ -80,17 +80,16 @@ jobs:
           RELEASE_COMMIT: ${{ github.sha }}
         run: |
           cat > notes.md <<'EOF'
-          After you play a song from a search and leave the search, next/previous now go on in the list on your screen instead of the search results.
+          See what plays next, and let tracks flow into each other.
 
-          - `Esc` puts the highlight on the playing song, and next goes on from there.
-          - Open a folder, album, artist or playlist after a search, and next plays from it.
-          - A search that finds nothing no longer makes next stop the music.
-          - Songs started from a list still stay in that list, as before.
+          - **Queue page** (`u`): reorder with `Shift-J`/`Shift-K`, remove with `x`, mark "up next" with `Shift-N`.
+          - **Crossfade** (Settings): 1 to 10 seconds. It replaces the separate Fade in and Fade out settings.
+          - **macOS**: the source has support for it, but it is untested and no macOS binary is included.
 
-          Playlists, drag and drop and several music folders are new since v1.8: see the [v1.8.1 notes](https://github.com/DrWernerFrank/aqua/releases/tag/v1.8.1).
+          Fixed: removing the playing song restarted the list from the top; renaming the playing playlist emptied the queue; adding a favorite re-dealt the shuffle; seeking while paused resumed; shuffle and repeat keys on the lyrics page; resetting a keybind could break two keys; number keys and `?` on non-Latin keyboard layouts; pasting a color code; same-named folders were merged; `Esc` after a search moved the highlight.
 
           **Windows Copilot key:** the Windows ZIP includes the provider that makes the Copilot key open aqua. Run install-windows.ps1, then follow windows-copilot-key/README.md. It needs the Windows SDK and trusting a certificate once. If you already set it up, just update aqua: the key keeps working.
 
           Both platforms require ffplay and ffprobe on PATH. The Linux x86-64 build requires glibc 2.35 or newer.
           EOF
-          gh release create "$RELEASE_VERSION" release/* --target "$RELEASE_COMMIT" --title "$RELEASE_VERSION - Next after a search" --notes-file notes.md
+          gh release create "$RELEASE_VERSION" release/* --target "$RELEASE_COMMIT" --title "$RELEASE_VERSION - Queue and crossfade" --notes-file notes.md

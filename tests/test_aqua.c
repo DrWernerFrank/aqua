@@ -33,67 +33,32 @@ static void check(int ok, const char *what, const char *file, int line) {
 
 /* ---- fades ---- */
 
-static void test_cycle_fade(void) {
-    CHECK(cycle_fade(0, 1) == 1);
-    CHECK(cycle_fade(1, 1) == 2);
-    CHECK(cycle_fade(2, -1) == 1);
-    CHECK(cycle_fade(30, 1) == 0);       /* wraps at the last preset */
-    CHECK(cycle_fade(0, -1) == 30);      /* and at the first */
-    CHECK(cycle_fade(3.5, 1) == 5);      /* a typed value between presets */
-    CHECK(cycle_fade(3.5, -1) == 3);
-    CHECK(cycle_fade(20, 1) == 30);
-    CHECK(cycle_fade(60, 1) == 30);      /* above the presets: stays on the last one */
-    CHECK(cycle_fade(60, -1) == 30);
-}
-
 static void test_fade_filter(void) {
     char buf[128];
 
-    fade_in = 0; fade_out = 0;
+    xfade = 0; crossing = 0;
     fade_filter(buf, sizeof buf, 0, 300);
     CHECK_STR(buf, "");
 
-    fade_in = 3; fade_out = 0;
-    fade_filter(buf, sizeof buf, 0, 300);
-    CHECK_STR(buf, "afade=t=in:st=0:d=3.00");
-
-    fade_in = 0; fade_out = 5;
+    fade_filter(buf, sizeof buf, 0, 200);
+    repeat = REP_ONE;                            /* something follows */
+    xfade = 5;                                   /* a picked song only fades out */
     fade_filter(buf, sizeof buf, 0, 200);
     CHECK_STR(buf, "afade=t=out:st=195.00:d=5.00");
-
-    /* after a seek there is no fade-in, but the fade-out still sits at the
-     * end of the remaining audio (ffplay resets timestamps at -ss) */
-    fade_in = 3; fade_out = 5;
-    fade_filter(buf, sizeof buf, 10, 200);
+    fade_filter(buf, sizeof buf, 10, 200);       /* still at the end after a seek */
     CHECK_STR(buf, "afade=t=out:st=185.00:d=5.00");
-
-    /* a track shorter than the fade-out: fade across what is left, from
-     * the top, instead of emitting a negative start time */
-    fade_in = 0; fade_out = 5;
-    fade_filter(buf, sizeof buf, 0, 4);
-    CHECK_STR(buf, "afade=t=out:st=0.00:d=4.00");
-
-    /* usage includes searches, so never emit a fade past the file */
-    fade_filter(buf, sizeof buf, 10, 4);
+    fade_filter(buf, sizeof buf, 0, 8);          /* too short to crossfade */
     CHECK_STR(buf, "");
 
-    /* unknown duration: fade-in still works, fade-out has nowhere to go */
-    fade_in = 2; fade_out = 5;
-    fade_filter(buf, sizeof buf, 0, -1);
-    CHECK_STR(buf, "afade=t=in:st=0:d=2.00");
-
-    /* both applied to one track */
-    fade_in = 1; fade_out = 1;
+    crossing = 1;                                /* one crossfaded in also fades in */
     fade_filter(buf, sizeof buf, 0, 300);
-    CHECK_STR(buf, "afade=t=in:st=0:d=1.00,afade=t=out:st=299.00:d=1.00");
-
-    /* a short buffer truncates but stays terminated */
-    fade_in = 3; fade_out = 3;
-    fade_filter(buf, 10, 0, 300);
+    CHECK_STR(buf, "afade=t=in:st=0:d=5.00,afade=t=out:st=295.00:d=5.00");
+    fade_filter(buf, sizeof buf, 0, -1);
+    CHECK_STR(buf, "afade=t=in:st=0:d=5.00");
+    fade_filter(buf, 10, 0, 300);                /* a short buffer stays terminated */
     CHECK(strlen(buf) < 10);
-    CHECK(strchr(buf, ',') == NULL);
 
-    fade_in = 0; fade_out = 0;
+    xfade = 0; crossing = 0; repeat = REP_OFF;
 }
 
 /* ---- keybinds ---- */
@@ -152,13 +117,12 @@ static void test_settings_roundtrip(void) {
     FILE *f = fopen(path, "w");
     CHECK(f != NULL);
     if (f) {
-        fprintf(f, "fadein=2.50\nfadeout=7.25\nbind_1=120\nbind_12=91\n");
+        fprintf(f, "crossfade=5\nbind_1=120\nbind_12=91\n");
         fclose(f);
     }
-    fade_in = fade_out = 0;
+    xfade = 0;
     load_settings();
-    CHECK(fade_in == 2.5);
-    CHECK(fade_out == 7.25);
+    CHECK(xfade == 5);
     CHECK(kb_key[KB_NEXT] == 'x');
     CHECK(kb_key[KB_VOLDN] == '[');
     CHECK(kb_key[KB_PLAY] == ' ');            /* unset rows keep the default */
@@ -166,28 +130,23 @@ static void test_settings_roundtrip(void) {
     /* out-of-range and hostile values are ignored or clamped */
     f = fopen(path, "w");
     if (f) {
-        fprintf(f, "fadein=-5\nfadeout=999\nbind_1=-3\nbind_99=65\n");
+        fprintf(f, "crossfade=999\nbind_1=-3\nbind_99=65\n");
         fclose(f);
     }
     load_settings();
-    CHECK(fade_in == 0);
-    CHECK(fade_out == 60);
+    CHECK(xfade == 0);
     CHECK(kb_key[KB_NEXT] == 'x');            /* n <= 0 ignored */
 
     /* saves everything it loaded */
     save_settings();
-    fade_in = fade_out = 0;
     kb_defaults();
     load_settings();
-    CHECK(fade_in == 0);
-    CHECK(fade_out == 60);
     CHECK(kb_key[KB_NEXT] == 'x');
 
     /* reset restores defaults without touching the music folder */
-    fade_in = 4; fade_out = 4; kbsel = KB_NEXT; kb_assign('z'); kb_open = 1;
+    xfade = 5; kbsel = KB_NEXT; kb_assign('z'); kb_open = 1;
     settings_reset();
-    CHECK(fade_in == 0);
-    CHECK(fade_out == 0);
+    CHECK(xfade == 0);
     CHECK(kb_open == 0);
     CHECK(kb_key[KB_NEXT] == 'n');
 
@@ -200,17 +159,15 @@ static void test_settings_rows(void) {
     CHECK(nset > 0);
     CHECK(set_vis[0] == SET_MUSIC);
 
-    int have_fadein = 0, have_fadeout = 0, have_binds = 0, have_scope_row = 0;
+    int have_xfade = 0, have_binds = 0, have_scope_row = 0;
     for (int i = 0; i < nset; i++) {
-        if (set_vis[i] == SET_FADEIN)  have_fadein = i;
-        if (set_vis[i] == SET_FADEOUT) have_fadeout = i;
+        if (set_vis[i] == SET_CROSSFADE) have_xfade = i;
         if (set_vis[i] == SET_KEYBINDS) have_binds = i;
         if (set_vis[i] >= SET_SC_MODE && set_vis[i] <= SET_SC_COLY) have_scope_row = 1;
         if (set_vis[i] == SET_RESET) CHECK(i == nset - 1);
     }
-    CHECK(have_fadein > 0);
-    CHECK(have_fadeout == have_fadein + 1);
-    CHECK(have_binds == have_fadeout + 1);
+    CHECK(have_xfade > 0);
+    CHECK(have_binds == have_xfade + 1);
     CHECK(!have_scope_row);
 
     scope_on = 1;
@@ -224,7 +181,6 @@ static void test_settings_rows(void) {
 }
 
 int main(void) {
-    test_cycle_fade();
     test_fade_filter();
     test_keybinds();
     test_settings_roundtrip();

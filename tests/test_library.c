@@ -236,7 +236,7 @@ static void test_queue(void) {
     tab = TAB_FOLDERS;
     build_albums(); rebuild_albums_view();
     CHECK(nalbums == 3);
-    for (int i = 0; i < nalbums; i++) if (!strcmp(albums[i], "sub")) open_album(i);
+    for (int i = 0; i < nalbums; i++) if (!strcmp(group_label(albums[i]), "sub")) open_album(i);
     CHECK(nview == 1 && nqueue == 4);
     switch_tab(TAB_TRACKS);
     CHECK(sel == 1);                                  /* back on the playing song */
@@ -277,7 +277,7 @@ static void stand_ins(void) {
     SetEnvironmentVariableW(L"PATH", path);
 #else
     static char path[32768];
-    put("ffplay", "#!/bin/sh\n"); put("ffprobe", "#!/bin/sh\n");
+    put("ffplay", "#!/bin/sh\nexec sleep 1\n"); put("ffprobe", "#!/bin/sh\n");
     CHECK(!chmod(in_root("ffplay"), 0755) && !chmod(in_root("ffprobe"), 0755));
     snprintf(path, sizeof path, "%s:%s", root, getenv("PATH") ? getenv("PATH") : "");
     setenv("PATH", path, 1);
@@ -289,9 +289,10 @@ static void keys(const char *s) { for (; *s; s++) handle_key((unsigned char)*s);
 
 static void open_in(char tab_key, const char *name) {
     handle_key(tab_key);
-    select_album(name);
+    for (int i = 0; i < nalview; i++)
+        if (!strcasecmp(group_label(albums[alview[i]]), name)) alsel = i;
     handle_key('\r');
-    CHECK(in_album && !strcasecmp(cur_album, name));
+    CHECK(in_album && !strcasecmp(group_label(cur_album), name));
 }
 
 /* the playing song, without the extension */
@@ -427,15 +428,330 @@ static void test_text(void) {
     CHECK(text_edit(buf, sizeof buf, &n, 127, 0) && n == 7);                /* one letter, two bytes */
 }
 
+static void test_queue_page_and_crossfade(void) {
+    restart(in_root("main"));
+    stand_ins();
+    sel = 0; play_selected();
+    CHECK(queue_len() == nqueue - 1);
+    int first = queue_item(0), second = queue_item(1);
+    qsel = 0; queue_key('N');                         /* both to "up next" */
+    qsel = 1; queue_key('N');
+    CHECK(nupnext == 2 && upnext[0] == first);
+    CHECK(queue_len() == nqueue - 1);                 /* up next isn't listed twice */
+    qsel = 0; queue_key('J');
+    CHECK(upnext[0] == second && upnext[1] == first && qsel == 1);
+    queue_key('x');                                   /* gone from the whole list */
+    CHECK(nupnext == 1 && upnext[0] == second && queue_len() == 2 && queue_pos(first) < 0);
+    int third = queue_item(1);
+    qsel = 1; queue_key('x');                         /* x below "up next" too */
+    CHECK(queue_len() == 1 && queue_pos(third) < 0);
+    refresh_lists(1);                                 /* and it stays gone */
+    CHECK(queue_len() == 1 && queue_pos(third) < 0);
+
+    xfade = 2;
+    tracks[cur].dur = 100; base_elapsed = 0; t_start_sec = now_sec();
+    crossfade_tick();                                 /* too early */
+    CHECK(nupnext == 1);
+    base_elapsed = 99;
+    crossfade_tick();
+    CHECK(cur == second && nupnext == 0);
+#ifdef _WIN32
+    CHECK(tail_h != NULL);
+    stop_child();
+    CHECK(tail_h == NULL);
+#else
+    CHECK(tail > 0);
+    stop_child();
+    CHECK(tail == -1);
+#endif
+    xfade = 0; cur = -1;
+    probe_cancel(&lyric_probe);
+}
+
+/* one frame at the default 24x80 (no terminal), thrown away */
+static void draw_quietly(void) {
+#ifndef _WIN32
+    fflush(stdout);
+    int keep = dup(STDOUT_FILENO), null = open("/dev/null", O_WRONLY);
+    dup2(null, STDOUT_FILENO);
+    draw();
+    dup2(keep, STDOUT_FILENO);
+    close(keep); close(null);
+#else
+    draw();
+#endif
+}
+
+static void test_ui_fixes(void) {
+    restart(in_root("mix"));
+    guide_open = 0;
+
+    /* Backspace after a swap */
+    kbsel = KB_NEXT; kb_assign('s');                  /* next = s, shuffle = n */
+    kb_open = 1; keybinds_key(127); kb_open = 0;
+    CHECK(kb_key[KB_NEXT] == 'n' && kb_key[KB_SHUFFLE] == 's');
+
+    /* a fixed key or a built-in alias warns */
+    for (const char *c = "xoceJ.?jG_"; *c; c++) {
+        kb_open = 1; kbsel = KB_FAV; kb_capture = 1;
+        keybinds_key(*c);
+        CHECK(strstr(set_msg, "now off") != NULL);
+        kb_defaults();
+    }
+    kb_open = 0;
+
+    /* a taller window fills up again */
+    tab = TAB_TRACKS; rebuild_view(); sel = nview - 1; scroll_top = sel;
+    draw_quietly();
+    CHECK(scroll_top == 0);
+    tab = TAB_SETTINGS; settings_rows(); setsel = nset - 1; scroll_top = setsel;
+    draw_quietly();
+    CHECK(scroll_top < setsel && scroll_top <= (nset + 5 > 16 ? nset + 5 - 16 : 0));
+
+    /* pasting a colour code */
+    tab = TAB_SETTINGS; settings_rows();
+    for (int i = 0; i < nset; i++) if (set_vis[i] == SET_ACCENT) setsel = i;
+    settings_key('\r');
+    CHECK(editing == 1);
+    snprintf(paste_buf, sizeof paste_buf, "#ff0000\n");
+    handle_key(KEY_PASTE);
+    handle_key('\r');
+    CHECK_STR(col[SET_ACCENT].code, "#ff0000");
+    set_color(&col[SET_ACCENT], col[SET_ACCENT].def);
+    setsel = 0;
+
+    /* custom Up / Down / Quit in the playlist picker */
+    kbsel = KB_DOWN; kb_assign('y');
+    kbsel = KB_UP;   kb_assign('w');
+    kbsel = KB_QUIT; kb_assign('z');
+    switch_tab(TAB_TRACKS); sel = 0;
+    pl_get("One"); pl_get("Two");
+    keys("a");
+    CHECK(pick_open);
+    picksel = 0;
+    keys("y"); CHECK(picksel == 1);
+    keys("w"); CHECK(picksel == 0);
+    keys("z"); CHECK(!pick_open);
+    kb_defaults();
+
+    /* esc after searching a list of names keeps the highlight */
+    for (int typing = 0; typing < 2; typing++) {
+        switch_tab(TAB_FOLDERS); alsel = 0;
+        keys("/rock"); if (!typing) keys("\r");
+        if (!typing && in_album) { back_to_albums(); }
+        keys(ESC);
+        CHECK(!query[0] && alsel < nalview && !strcmp(group_label(albums[alview[alsel]]), "rock"));
+    }
+
+    /* 'a' on an empty playlist says something */
+    notice_text[0] = '\0';
+    switch_tab(TAB_PLAYLISTS); select_album("One"); keys("a");
+    CHECK(!pick_open && notice_text[0]);
+
+    /* shuffle and repeat work in the lyrics view */
+    int was = repeat;
+    reader_key('r'); CHECK(repeat != was);
+    repeat = was;
+
+#ifdef _WIN32
+    /* a non-Latin layout: the key's position counts */
+    KEY_EVENT_RECORD ke = { .wVirtualScanCode = 0x02, .uChar.UnicodeChar = 0x6F1 };
+    CHECK(key_from_event(&ke) == '1');
+    ke.wVirtualScanCode = 0x35; ke.uChar.UnicodeChar = 0x61F; ke.dwControlKeyState = SHIFT_PRESSED;
+    CHECK(key_from_event(&ke) == '?');
+#endif
+
+    /* folders with the same name stay apart */
+    make_dir(in_root("x")); make_dir(in_root("x/live")); make_dir(in_root("y")); make_dir(in_root("y/live"));
+    put("x/live/1.mp3", "x"); put("y/live/2.mp3", "x"); put("y/live/3.mp3", "x");
+    restart(in_root("x"));
+    CHECK(folder_add(in_root("y")) >= 0);
+    switch_tab(TAB_FOLDERS);
+    CHECK(nalbums == 3 && !strcmp(group_label(albums[0]), "live") && !strcmp(group_label(albums[1]), "live"));
+    keys("/live\r"); CHECK(in_album || nalview == 2);
+    if (in_album) back_to_albums();
+    clear_query(); rebuild_albums_view();
+    alsel = 1; keys("a"); CHECK(pick_open && npick == 2); keys(ESC);
+    keys("\r"); CHECK(in_album && nview == 2);
+    library_rescan();
+    CHECK(in_album && nview == 2);
+    keys(ESC); CHECK(!in_album && alsel == 1);
+    folder_remove(1);
+}
+
+#ifndef _WIN32
+/* stand-ins for the GLib calls behind the MPRIS metadata: record the strings */
+static char mpris_seen[2048];
+static GVariant *fake_string(const char *s) {
+    size_t n = strlen(mpris_seen);
+    snprintf(mpris_seen + n, sizeof mpris_seen - n, "%s|", s);
+    return (GVariant *)1;
+}
+static GVariant *fake_wrap(GVariant *v) { return v; }
+static GVariant *fake_entry(GVariant *k, GVariant *v) { (void)v; return k; }
+static GVariant *fake_array(const GVariantType *t, GVariant *const *v, size_t n) { (void)t; (void)v; (void)n; return (GVariant *)1; }
+static GVariant *fake_strv(const char *const *v, long n) { if (n == 1) fake_string(v[0]); return (GVariant *)1; }
+static int fake_utf8(const char *s, long n, const char **e) { (void)s; (void)n; (void)e; return 1; }
+#endif
+
+/* the playlist "Fix" with the first four songs of mix/, open, `at` playing */
+static void open_fix(int at) {
+    restart(in_root("mix"));
+    guide_open = 0; shuffle = 0; repeat = REP_OFF;
+    int old = pl_find("Fix");
+    if (old >= 0) pl_delete(old);
+    int p = pl_get("Fix");
+    const char *songs[] = { "mix/jazz/jazz 1.mp3", "mix/jazz/jazz 2.mp3", "mix/jazz/jazz 3.mp3", "mix/rock/rock 1.mp3" };
+    for (int i = 0; i < 4; i++) pl_add(&pls[p], track(songs[i]));
+    pl_save(&pls[p]);
+    open_in('5', "Fix");
+    sel = at; play_selected();
+    CHECK(nqueue == 4);
+}
+
+static void test_playback_fixes(void) {
+    /* removing the playing song goes on from where it was */
+    open_fix(1);
+    keys("x"); CHECK(nqueue == 3);
+    next_track(); CHECK_STR(playing(), "jazz 3");
+    open_fix(2);
+    toggle_favorite(cur); toggle_favorite(cur);
+    open_in('5', FAVORITES); sel = 0; play_selected();
+    toggle_favorite(track("mix/jazz/jazz 1.mp3")); toggle_favorite(cur);
+    toggle_favorite(track("mix/jazz/jazz 1.mp3"));
+
+    /* renaming the playing playlist keeps the queue, also when it fails */
+    open_fix(1);
+    pl_target = pl_find("Fix"); name_start(NAME_RENAME, "Fixed"); name_finish();
+    CHECK(nqueue == 4 && !strcmp(queue_src.key, "Fixed"));
+    CHECK(file_remove(in_root("playlists/Fixed.m3u8")));
+    pl_target = pl_find("Fixed"); name_start(NAME_RENAME, "Other"); name_finish();
+    refresh_lists(1);
+    CHECK(nqueue == 4 && !strcmp(queue_src.key, "Fixed"));
+    /* deleting it goes on to all tracks */
+    pl_save(&pls[pl_find("Fixed")]);
+    pl_target = pl_find("Fixed"); pl_confirm = 1; keys("y");
+    CHECK(pl_find("Fixed") < 0 && nqueue >= 6);
+
+    /* shuffled: f, a, a drop and a rescan leave what was dealt alone */
+    open_fix(0);
+    toggle_shuffle();
+    next_track(); next_track();
+    int dealt[4]; memcpy(dealt, queue, sizeof dealt);
+    int at = queue_pos(q_last);
+    toggle_favorite(cur); library_rescan();
+    pl_add(&pls[pl_find("Fix")], track("mix/rock/rock 2.mp3")); refresh_lists(1);
+    drop1("\"%s\"%s", in_root("loose/two.mp3"), "");
+    CHECK(nqueue >= 5 && queue_pos(q_last) == at && !memcmp(dealt, queue, (size_t)(at + 1) * sizeof *queue));
+    int n = 0;
+    for (int i = 0; i < nqueue; i++) if (n < 4 && queue[i] == dealt[n]) n++;
+    CHECK(n == 4);                                    /* and in the same order */
+    toggle_favorite(cur);
+    shuffle = 0;
+
+    /* seeking while paused stays paused */
+    open_fix(0);
+    tracks[cur].dur = 100;
+    toggle_pause(); seek(10);
+    CHECK(paused && elapsed() >= 9 && elapsed() < 12);
+#ifdef _WIN32
+    CHECK(WaitForSingleObject(child_h, 300) == WAIT_TIMEOUT);   /* suspended, or it would have exited */   /* the stand-in would exit at once */
+#else
+    int st = 0;
+    CHECK(waitpid(child, &st, WUNTRACED) == child && WIFSTOPPED(st));
+#endif
+    stop_child();
+
+    /* s, r and the volume key on the lyrics page; none of them seeks */
+    open_fix(0);
+    tracks[cur].dur = 100; base_elapsed = 50; t_start_sec = now_sec();
+    int was_shuffle = shuffle, was_repeat = repeat, was_volume = volume, gen = play_gen;
+    reader_key('s'); CHECK(shuffle != was_shuffle);
+    reader_key('r'); CHECK(repeat != was_repeat);
+    reader_key('_'); CHECK(volume < was_volume || !was_volume);
+    CHECK(play_gen == gen);
+    shuffle = was_shuffle; repeat = was_repeat; volume = was_volume; save_settings();
+
+    /* no fade-out into silence */
+    open_fix(3);
+    xfade = 2;
+    CHECK(!has_next() && fade_out_len(100) == 0);
+    tracks[cur].dur = 100; base_elapsed = 99; t_start_sec = now_sec();
+    crossfade_tick();
+    CHECK_STR(playing(), "rock 1");
+    repeat = REP_ALL; CHECK(fade_out_len(100) == 2);
+    repeat = REP_OFF; xfade = 0;
+
+    /* "up next" after the last removed song, or with nothing played: once only */
+    open_fix(0);
+    keys("x");                                        /* the playing one, the first */
+    toggle_upnext(track("mix/jazz/jazz 3.mp3"));
+    next_track(); CHECK_STR(playing(), "jazz 3");
+    next_track(); CHECK_STR(playing(), "jazz 2");
+    next_track(); CHECK_STR(playing(), "rock 1");
+
+    /* x on the queue page takes out an "up next" song already played, too */
+    open_fix(2);
+    int first = track("mix/jazz/jazz 1.mp3");
+    toggle_upnext(first);
+    qsel = 0; queue_key('x');
+    CHECK(!nupnext && queue_pos(first) < 0 && nqueue == 3);
+
+    /* hand edits: songs added and removed around them, and a search left */
+    open_fix(0);
+    queue_key('x');                                   /* jazz 2 */
+    int gone = track("mix/jazz/jazz 2.mp3"), fix = pl_find("Fix");
+    pl_add(&pls[fix], track("mix/rock/rock 2.mp3")); refresh_lists(1);
+    pl_remove(&pls[fix], track("mix/rock/rock 1.mp3")); refresh_lists(1);
+    CHECK(queue_pos(gone) < 0 && nqueue == 3 && queue_pos(track("mix/rock/rock 2.mp3")) == 2);
+    open_fix(0);
+    keys("/jazz\r"); play_selected();
+    queue_key('x');
+    keys(ESC);
+    CHECK(queue_pos(gone) < 0 && nqueue == 3);
+
+#ifndef _WIN32
+    /* MPRIS: title and artist, the file name without a tag, never the path */
+    media_bus.variant_string = fake_string;
+    media_bus.variant_object_path = fake_string;
+    media_bus.variant_wrap = fake_wrap;
+    media_bus.variant_entry = fake_entry;
+    media_bus.variant_array = fake_array;
+    media_bus.variant_strv = fake_strv;
+    media_bus.utf8_validate = fake_utf8;
+    mpris_seen[0] = '\0';
+    media_property(NULL, NULL, NULL, NULL, "Metadata", NULL, NULL);
+    CHECK(strstr(mpris_seen, "xesam:title|") && strstr(mpris_seen, "jazz 1|") && !strstr(mpris_seen, root));
+    tracks[cur].title = strpool("Blue"); tracks[cur].artist = strpool("Miles");
+    mpris_seen[0] = '\0';
+    media_property(NULL, NULL, NULL, NULL, "Metadata", NULL, NULL);
+    CHECK(strstr(mpris_seen, "Blue|") && strstr(mpris_seen, "Miles|") && strstr(mpris_seen, "xesam:artist|"));
+    memset(&media_bus, 0, sizeof media_bus);
+#endif
+
+    stop_child();
+    probe_cancel(&lyric_probe);
+    pl_delete(pl_find("Fix"));
+    cur = q_last = -1; nupnext = 0;
+}
+
 int main(int argc, char **argv) {
     (void)argv;
-    if (argc > 1) return 0;                           /* started as ffplay or ffprobe: see stand_ins() */
+    if (argc > 1) {                                   /* started as ffplay or ffprobe: see stand_ins() */
+#ifdef _WIN32
+        if (strstr(argv[0], "ffplay")) Sleep(200);    /* long enough to be paused */
+#endif
+        return 0;
+    }
     setup();
     test_folders();
     test_drops();
     test_playlists();
     test_queue();
     test_search_queue();
+    test_ui_fixes();
+    test_queue_page_and_crossfade();
+    test_playback_fixes();
     test_cache();
     test_text();
 #ifdef _WIN32

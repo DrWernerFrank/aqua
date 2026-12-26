@@ -181,20 +181,23 @@ static void forget_track(int index) {
     int w = 0;
     for (int i = 0; i < nupnext; i++) if (upnext[i] != index) upnext[w++] = upnext[i];
     nupnext = w;
+    int was = queue_pos(index);
     if (q_last == index) {               /* carry on from the song before it */
         int p = queue_pos(index);
         q_last = p > 0 ? queue[p - 1] : -1;
     }
+    if (was >= 0) queue_drop(was);
     ntracks--;
     memmove(tracks + index, tracks + index + 1, (size_t)(ntracks - index) * sizeof *tracks);
     fix_index(&cur, index);
     fix_index(&q_last, index);
     for (int i = 0; i < nupnext; i++) fix_index(&upnext[i], index);
+    for (int i = 0; i < nqueue; i++) fix_index(&queue[i], index);
     for (int p = 0; p < npls; p++)
         for (int i = 0; i < pls[p].n; i++) fix_index(&pls[p].item[i], index);
     path_index(ntracks);
     probe_next = 0;
-    nqueue = nview = 0;                  /* rebuilt by the caller */
+    nview = 0;                           /* rebuilt by the caller */
     for (int p = 0; p < npls; p++) if (p >= (int)sizeof touched || touched[p]) pl_save(&pls[p]);
     if (added) added_save();
 }
