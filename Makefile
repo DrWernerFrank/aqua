@@ -10,7 +10,7 @@ BIN = aqua.exe
 LDLIBS += -lgdi32 -lruntimeobject -lole32 -luuid
 else
 BIN = aqua
-LDLIBS += -ldl
+LDLIBS += -ldl -lm
 endif
 
 DISTDIR = dist/aqua-$(VERSION)-linux-$(ARCH)

@@ -84,6 +84,8 @@
 #define PLAT_SCOPE_MS 8
 #endif
 
+#include <math.h>
+
 /* Paths are UTF-8 here. MinGW's PATH_MAX is 260, which is Windows' limit in
  * characters: a Persian or Japanese name takes 2-3 bytes per character, so a
  * buffer that size silently dropped songs with long names. */
@@ -143,6 +145,7 @@ enum { TF_FOLDER = 1,           /* found in one of the music folders */
        TF_GONE   = 8,           /* the file is not there (deleted, drive unplugged) */
        TF_SEEN   = 16,          /* scratch bit for library_scan() and build_queue() */
        TF_DROPPED = 32,         /* taken out of the queue by hand */
+       TF_QUEUED = 64,          /* explicitly appended from global search */
        TF_LIB    = TF_FOLDER | TF_ADDED };
 
 static Track *tracks = NULL;
@@ -160,6 +163,11 @@ static int nview = 0;
 static char query[128] = "";
 static int qlen = 0;
 static int searching = 0;    /* 1 while typing a query */
+static int queue_search = 0, queue_search_top = 0;
+static int q_batch = 0;                 /* queue includes a confirmed global search */
+static char queue_query[sizeof query];
+static int queue_query_len, *queue_matches, nqueue_matches, queue_match_cap;
+static int info_track = -1, info_top = 0, info_rows = 0;
 
 /* tabs: a flat Tracks list, Albums / Folders / Artists / Playlists browsers,
  * the oscilloscope, Settings */
@@ -194,6 +202,7 @@ static const char *browse_key(const Track *t, int bt) {
 
 /* what a group is called on screen: folders are keyed by their whole path */
 static const char *group_label(const char *key) {
+    if (tab == TAB_PLAYLISTS && !*key) return "Recently Played";
     if (tab != TAB_FOLDERS) return key;
     const char *end = key;
     for (const char *p = key; *p; p++) if (*p == '/' || *p == '\\') end = p + 1;
@@ -235,7 +244,7 @@ enum { SET_ACCENT, SET_BG, SET_TEXT,          /* colour rows: index col[] */
        SET_SC_XYVIEW, SET_SC_SMOOTH,
        SET_SC_COLX, SET_SC_COLY,                             /* colour rows: col[3], col[4] */
        SET_CROSSFADE, SET_KEYBINDS,
-       SET_GUIDE, SET_RESET, SET_COUNT };
+       SET_SLEEP, SET_GUIDE, SET_RESET, SET_COUNT };
 static const char *const set_names[SET_COUNT] = {
     "Accent color", "Background color", "Text color",
     "Seek step", "Volume step", "Start on tab", "Music folders",
@@ -245,7 +254,7 @@ static const char *const set_names[SET_COUNT] = {
     "Scope X-Y view", "Scope X-Y smoothing",
     "Scope X color (left)", "Scope Y color (right)",
     "Crossfade", "Custom keybinds",
-    "Guide", "Reset all settings"
+    "Sleep timer", "Guide", "Reset all settings"
 };
 typedef struct {
     char code[12];        /* as shown to the user */
@@ -285,19 +294,20 @@ enum {
     KB_PLAY, KB_NEXT, KB_PREV, KB_SEEKF, KB_SEEKB,
     KB_UP, KB_DOWN, KB_SHUFFLE, KB_REPEAT, KB_SEARCH, KB_QUIT,
     KB_VOLUP, KB_VOLDN, KB_LYRICS, KB_IMPORT,
-    KB_ADDTO, KB_FAV, KB_PLAYNEXT, KB_QUEUE, KB_COUNT        /* new actions go last: the settings file stores the number */
+    KB_ADDTO, KB_FAV, KB_PLAYNEXT, KB_QUEUE, KB_QUEUESEARCH, KB_INFO, KB_COUNT
 };
 static const char *const kb_names[KB_COUNT] = {
     "Play / pause", "Next track", "Previous track",
     "Seek forward", "Seek back", "Move up", "Move down",
     "Shuffle", "Repeat", "Search", "Quit",
     "Volume up", "Volume down", "Show lyrics", "Import lyrics",
-    "Add to playlist", "Favorite", "Play this next", "Show the queue"
+    "Add to playlist", "Favorite", "Play this next", "Show the queue",
+    "Search to queue", "Track info"
 };
 static const int kb_def[KB_COUNT] = {
     ' ', 'n', 'b', KEY_RIGHT, KEY_LEFT,
     KEY_UP, KEY_DOWN, 's', 'r', '/', 'q', '+', '-', 'l', 'i',
-    'a', 'f', 'N', 'u'
+    'a', 'f', 'N', 'u', 'Q', 't'
 };
 static int kb_key[KB_COUNT];
 static int kb_open = 0;                  /* 1 = the keybind editor is showing */
@@ -315,6 +325,9 @@ static int xfade = 0;
 static int crossing = 0;                 /* 1 while starting a track over a tail */
 static const int xfade_opts[] = { 0, 1, 2, 3, 5, 8, 10 };
 static int queue_open = 0, qsel = 0;     /* the queue page */
+static const int sleep_opts[] = { 0, -1, 15, 30, 60 };
+static int sleep_mode = 0;              /* -1 = at track end; positive = minutes */
+static double sleep_deadline = 0;
 
 static double fade_in_len(void) { return crossing ? xfade : 0; }
 /* only a track that gets crossfaded fades out at its end */
@@ -498,12 +511,13 @@ static int set_color(Color *c, const char *code) {
 static const int seek_opts[] = { 5, 10, 15, 30, 60 };
 static const int vol_opts[]  = { 1, 2, 5, 10 };
 /* oscilloscope tab (see "oscilloscope" below) */
-static const char *const sc_mode_names[] = { "Wave", "Stereo", "X-Y" };
+enum { SC_WAVE, SC_STEREO, SC_XY, SC_SPECTRUM, SC_MODE_COUNT };
+static const char *const sc_mode_names[SC_MODE_COUNT] = { "Wave", "Stereo", "X-Y", "Spectrum" };
 static const int sc_span_opts[]  = { 10, 20, 50, 100, 200 };      /* ms across the screen */
 static const int sc_gain_opts[]  = { 0, 1, 2, 4, 8 };             /* 0 = auto */
 static const int sc_fps_opts[]   = { 15, 30, 60 };
 static const int sc_delay_opts[] = { 0, 100, 200, 300, 400, 500 };/* ms the picture trails the clock */
-static int sc_mode   = 0;      /* 0 wave (L+R), 1 stereo (L over R), 2 X-Y */
+static int sc_mode   = SC_WAVE;
 static int sc_span   = 50;
 static int sc_gain   = 0;
 static int sc_trig   = 1;      /* hold the wave still on a rising zero crossing */
@@ -566,7 +580,7 @@ static void load_settings(void) {
         else if (!strcmp(ln, "scope"))      scope_on = (n != 0);
         else if (!strcmp(ln, "sccolx"))     set_color(&col[3], v);
         else if (!strcmp(ln, "sccoly"))     set_color(&col[4], v);
-        else if (!strcmp(ln, "scmode"))     { if (n >= 0 && n < 3) sc_mode = n; }
+        else if (!strcmp(ln, "scmode"))     { if (n >= 0 && n < SC_MODE_COUNT) sc_mode = n; }
         else if (!strcmp(ln, "scspan"))     sc_span  = cycle_opt(sc_span_opts, 5, n, 0);
         else if (!strcmp(ln, "scgain"))     sc_gain  = cycle_opt(sc_gain_opts, 5, n, 0);
         else if (!strcmp(ln, "sctrig"))     sc_trig  = (n != 0);
@@ -614,7 +628,7 @@ static void setting_step(int dir) {
         case SET_VOLSTEP: vol_step  = cycle_opt(vol_opts, 4, vol_step, dir); break;
         case SET_START:   start_tab = (start_tab + dir + START_TABS) % START_TABS; break;
         case SET_EXP_SCOPE: scope_on = !scope_on; settings_rows(); break;   /* shows / hides the tab and its rows */
-        case SET_SC_MODE:  sc_mode  = (sc_mode + dir + 3) % 3; break;
+        case SET_SC_MODE:  sc_mode  = (sc_mode + dir + SC_MODE_COUNT) % SC_MODE_COUNT; break;
         case SET_SC_SPAN:  sc_span  = cycle_opt(sc_span_opts, 5, sc_span, dir); break;
         case SET_SC_GAIN:  sc_gain  = cycle_opt(sc_gain_opts, 5, sc_gain, dir); break;
         case SET_SC_TRIG:  sc_trig  = !sc_trig; break;
@@ -634,7 +648,7 @@ static void settings_reset(void) {
     for (int i = 0; i < 5; i++) set_color(&col[i], col[i].def);
     seek_step = 5; vol_step = 5; start_tab = TAB_TRACKS;
     sc_mode = 0; sc_span = 50; sc_gain = 0; sc_trig = 1; sc_blocks = 0; sc_fps = 30; sc_delay = 200; sc_smooth = 3; sc_xyview = 1;
-    xfade = 0; kb_defaults(); kb_open = 0; kb_capture = 0;
+    xfade = 0; sleep_mode = 0; kb_defaults(); kb_open = 0; kb_capture = 0;
     scope_on = 0; settings_rows();           /* experimental features go back to off */
     set_msg = "all settings reset";
     save_settings();
@@ -1683,6 +1697,7 @@ static int ncache = 0;
 static char cache_file[PATH_MAX];
 static char added_file[PATH_MAX];        /* songs dropped onto the player */
 static char playlist_dir[PATH_MAX];      /* one .m3u8 per playlist */
+static char recent_file[PATH_MAX];
 
 static int cmp_cache(const void *a, const void *b) {
     return strcmp(((const CacheEnt *)a)->path, ((const CacheEnt *)b)->path);
@@ -1717,6 +1732,7 @@ static void init_cache_path(void) {
     snprintf(settings_file, sizeof settings_file, "%.*s" SEP "settings", room, dir);
     snprintf(added_file, sizeof added_file, "%.*s" SEP "added.m3u8", room, dir);
     snprintf(playlist_dir, sizeof playlist_dir, "%.*s" SEP "playlists", room, dir);
+    snprintf(recent_file, sizeof recent_file, "%.*s" SEP "recent.tsv", room, dir);
 }
 
 /* take the next tab-delimited field, advancing *pp past the tab */
@@ -1904,6 +1920,38 @@ static void save_cache(void) {
 }
 
 #include "playlists.h"
+
+#define RECENT_LIMIT 50
+static int recent[RECENT_LIMIT], nrecent;
+
+static void recent_load(void) {
+    FILE *f = u8_fopen(recent_file, "rb");
+    if (!f) return;
+    char line[2 * PATH_MAX + 2];
+    while (nrecent < RECENT_LIMIT && fgets(line, sizeof line, f)) {
+        char *end = strchr(line, '\n');
+        if (!end) break;
+        *end = '\0';
+        const char *path = unescape_in(line);
+        if (!is_abs(path) || strlen(path) >= PATH_MAX) continue;
+        int track = track_for_path(path), i = 0;
+        while (i < nrecent && recent[i] != track) i++;
+        if (i == nrecent) recent[nrecent++] = track;
+    }
+    fclose(f);
+}
+
+static void recent_save(void) {
+    FILE *f = save_begin(recent_file);
+    if (f) {
+        for (int i = 0; i < nrecent; i++) {
+            put_escaped(f, tracks[recent[i]].path);
+            fputc('\n', f);
+        }
+        if (save_commit(f, recent_file)) return;
+    }
+    notice("Could not save Recently Played");
+}
 
 /* ---- terminal ---- */
 static void term_raw(void) {
@@ -2464,7 +2512,13 @@ static int cmp_view(const void *a, const void *b) {
 /* write the tracks of list `s`, in order, to out[]; returns how many */
 static int collect(const ListSrc *s, int *out) {
     int n = 0;
+    if (s->tab < 0) return 0;                           /* a search-built queue, no source list */
     if (s->in && s->tab == TAB_PLAYLISTS) {              /* in the order the user gave it */
+        if (!s->key[0]) {
+            for (int i = 0; i < nrecent; i++)
+                if (track_matches(&tracks[recent[i]], s->query)) out[n++] = recent[i];
+            return n;
+        }
         int p = pl_find(s->key);
         for (int i = 0; p >= 0 && i < pls[p].n; i++)
             if (track_matches(&tracks[pls[p].item[i]], s->query)) out[n++] = pls[p].item[i];
@@ -2494,7 +2548,7 @@ static void *xrealloc(void *p, size_t n) {
 /* grow the per-track arrays along with the library */
 static void lists_reserve(void) {
     static int cap = 0;
-    int want = ntracks > npls ? ntracks : npls;
+    int want = ntracks > npls + 1 ? ntracks : npls + 1;
     if (want <= cap && cap) return;
     cap = want + want / 8 + 64;
     view      = xrealloc(view,      (size_t)cap * sizeof *view);
@@ -2503,6 +2557,18 @@ static void lists_reserve(void) {
     album_n   = xrealloc(album_n,   (size_t)cap * sizeof *album_n);
     alview    = xrealloc(alview,    (size_t)cap * sizeof *alview);
     album_tmp = xrealloc(album_tmp, (size_t)cap * sizeof *album_tmp);
+}
+
+static void find_queue_matches(void) {
+    nqueue_matches = 0;
+    if (!queue_query[0]) return;
+    if (queue_match_cap < ntracks || !queue_matches) {
+        queue_match_cap = ntracks + 1;
+        queue_matches = xrealloc(queue_matches, (size_t)queue_match_cap * sizeof *queue_matches);
+    }
+    ListSrc source = { .tab = TAB_TRACKS };
+    strcpy(source.query, queue_query);
+    nqueue_matches = collect(&source, queue_matches);
 }
 
 /* ---- play queue ---- */
@@ -2518,7 +2584,13 @@ static ListSrc built_src;                /* what the queue was last filled from 
 static int built_shuffle = 0;
 
 /* the next build deals the queue from scratch */
-static void queue_fresh(void) { q_edited = 0; built_src.tab = -1; }
+static void queue_fresh(void) {
+    if (q_batch)
+        for (int i = 0; i < ntracks; i++) tracks[i].flags &= ~TF_QUEUED;
+    if (queue_src.tab < 0) queue_src = view_src;
+    q_edited = q_batch = 0;
+    built_src.tab = -2;
+}
 
 /* fill the queue from queue_src; files that aren't there are skipped. With
  * shuffle on, the current track goes first so every other one follows it. A
@@ -2528,7 +2600,8 @@ static void build_queue(void) {
     lists_reserve();
     int same_list = built_src.tab == queue_src.tab && built_src.in == queue_src.in && !strcmp(built_src.key, queue_src.key);
     int same = same_list && built_shuffle == shuffle && !strcmp(built_src.query, queue_src.query);
-    int keep = same && (shuffle || q_edited), old_n = nqueue;
+    int keep = same && (shuffle || q_edited || (queue_src.in && queue_src.tab == TAB_PLAYLISTS && !queue_src.key[0]));
+    int old_n = nqueue;
     built_src = queue_src;
     built_shuffle = shuffle;
     int *old = xmalloc((size_t)(old_n + 1) * sizeof *old);
@@ -2539,7 +2612,11 @@ static void build_queue(void) {
 
     int *got = xmalloc((size_t)(ntracks + 1) * sizeof *got), n = collect(&queue_src, got);
     nqueue = 0;
-    for (int i = 0; i < ntracks; i++) tracks[i].flags &= ~TF_SEEN;
+    for (int i = 0; i < ntracks; i++) {
+        tracks[i].flags &= ~TF_SEEN;
+        if (keep && (tracks[i].flags & (TF_QUEUED | TF_GONE | TF_DROPPED)) == TF_QUEUED)
+            tracks[i].flags |= TF_SEEN;
+    }
     for (int i = 0; i < n; i++)
         if (!(tracks[got[i]].flags & (TF_GONE | TF_DROPPED))) tracks[got[i]].flags |= TF_SEEN;
     if (keep)
@@ -2572,11 +2649,37 @@ static void build_queue(void) {
     free(old);
 }
 
+static int append_queue_matches(void) {
+    if (!nqueue_matches) return 0;
+    lists_reserve();
+    if (cur < 0 && q_last < 0 && !q_edited) {
+        /* Idle: the normal queue is only a preview of the visible list. */
+        queue_src = built_src = (ListSrc){ .tab = -1 };
+        built_shuffle = shuffle;
+        nqueue = 0;
+        q_last = -1;
+    }
+
+    for (int i = 0; i < ntracks; i++) tracks[i].flags &= ~TF_SEEN;
+    for (int i = 0; i < nqueue; i++) tracks[queue[i]].flags |= TF_SEEN;
+    for (int i = 0; i < nupnext; i++) tracks[upnext[i]].flags |= TF_SEEN;
+    if (cur >= 0) tracks[cur].flags |= TF_SEEN;
+    int before = nqueue;
+    for (int i = 0; i < nqueue_matches; i++) {
+        int track = queue_matches[i];
+        if (tracks[track].flags & TF_SEEN) continue;
+        tracks[track].flags = (short)((tracks[track].flags | TF_SEEN | TF_QUEUED) & ~TF_DROPPED);
+        queue[nqueue++] = track;
+    }
+    if (nqueue > before || queue_src.tab < 0) { q_edited = q_batch = 1; q_loose = 0; }
+    return nqueue - before;
+}
+
 /* rebuild the visible track list. While nothing plays it is also the queue;
  * after that the queue only follows searches in the list it came from. A song
  * found with a search came from no list, so then the queue is whichever list is
  * on the screen, until next/prev play something from it (play_queued). */
-static void rebuild_view(void) {
+static void collect_view(void) {
     lists_reserve();
     view_src.tab = in_album ? tab : TAB_TRACKS;
     view_src.in = in_album;
@@ -2585,7 +2688,10 @@ static void rebuild_view(void) {
     nview = collect(&view_src, view);
     if (sel >= nview) sel = nview ? nview - 1 : 0;
     if (sel < 0) sel = 0;
+}
 
+static void rebuild_view(void) {
+    collect_view();
     if (q_edited) return;
     int same = queue_src.tab == view_src.tab && queue_src.in == view_src.in && !strcmp(queue_src.key, view_src.key);
     if (cur >= 0 && !same && !(q_loose && on_track_list() && nview)) return;
@@ -2606,6 +2712,8 @@ static void build_albums(void) {
     nalbums = 0;
     if (tab == TAB_PLAYLISTS) {
         for (; nalbums < npls; nalbums++) { albums[nalbums] = pls[nalbums].name; album_n[nalbums] = pls[nalbums].n; }
+        albums[nalbums] = "";
+        album_n[nalbums++] = nrecent;
         return;
     }
     int n = 0;
@@ -2638,7 +2746,7 @@ static void apply_query(void) {
  * too: otherwise next/prev would go on through results nobody sees any more. */
 static void clear_query(void) {
     qlen = 0; query[0] = '\0';
-    if (!queue_src.query[0]) return;
+    if (!queue_src.query[0] || q_batch) return;
     queue_src.query[0] = '\0';
     build_queue();
 }
@@ -2707,6 +2815,27 @@ static int select_in_view(int track) {
     return 0;
 }
 
+static void remember_play(int track) {
+    if (cur != track || (nrecent && recent[0] == track)) return;
+    if (tracks[track].flags & TF_GONE) return;
+    int i = 0;
+    while (i < nrecent && recent[i] != track) i++;
+    if (i == nrecent && nrecent < RECENT_LIMIT) nrecent++;
+    if (i == RECENT_LIMIT) i--;
+    memmove(recent + 1, recent, (size_t)i * sizeof *recent);
+    recent[0] = track;
+    recent_save();
+
+    if (tab == TAB_PLAYLISTS) {
+        album_n[npls] = nrecent;
+        if (in_album && !*cur_album) {
+            int selected = sel < nview ? view[sel] : -1;
+            collect_view();
+            select_in_view(selected);
+        }
+    }
+}
+
 /* esc: from the search back to the whole list, at the playing song if it is there */
 static void leave_search(void) {
     int track = sel < nview ? view[sel] : -1;
@@ -2725,6 +2854,7 @@ static void refresh_lists(int members) {
     rebuild_view();
     if (track >= 0) select_in_view(track);
     if (members || !shuffle) build_queue();
+    if (queue_search) find_queue_matches();
 }
 
 /* play a song the user picked from the visible list: that list is the queue now */
@@ -2744,13 +2874,17 @@ static void play_selected(void) {
     queue_fresh();
     queue_src = view_src;
     build_queue();
+    if (cur >= 0 && cur != track && sleep_mode < 0) sleep_mode = 0;
     play_track(track, from);
+    remember_play(track);
 }
 
 /* play, keeping the highlight on the playing song if it was there */
 static void play_and_follow(int track) {
     int follow = cur < 0 || (sel < nview && view[sel] == cur);
+    if (cur >= 0 && cur != track && sleep_mode < 0) sleep_mode = 0;
     play_track(track, 0);
+    remember_play(track);
     if (follow) select_in_view(track);
 }
 
@@ -2813,6 +2947,7 @@ static void advance(void) {
 }
 
 static int has_next(void) {
+    if (sleep_mode < 0) return 0;
     if (repeat == REP_ONE || nupnext) return 1;
     return nqueue && (repeat != REP_OFF || queue_pos(q_last) + 1 < nqueue);
 }
@@ -2877,7 +3012,7 @@ static void queue_remove(int i) {
         upnext_remove(i);
         if (p < 0 || queue[p] == q_last) return;     /* the playing song keeps its place */
     } else p = queue_rest(i - nupnext);
-    tracks[queue[p]].flags |= TF_DROPPED;
+    tracks[queue[p]].flags = (short)((tracks[queue[p]].flags | TF_DROPPED) & ~TF_QUEUED);
     queue_drop(p);
     q_edited = 1; q_loose = 0;
 }
@@ -2913,9 +3048,51 @@ static void toggle_upnext(int track) {
     notice("Up next (%d): %s", nupnext, title);
 }
 
-/* s: shuffle on/off. The queue is dealt again around the playing song. */
-static void toggle_shuffle(void) { shuffle = !shuffle; queue_fresh(); build_queue(); save_settings(); }
+/* Preserve an edited queue's membership when toggling shuffle. */
+static void toggle_shuffle(void) {
+    shuffle = !shuffle;
+    if (q_batch) {
+        built_shuffle = shuffle;
+        int from = queue_from();
+        if (shuffle) for (int i = nqueue - 1; i > from; i--) {
+            int j = from + rand() % (i - from + 1);
+            int tmp = queue[i]; queue[i] = queue[j]; queue[j] = tmp;
+        }
+    } else { queue_fresh(); build_queue(); }
+    save_settings();
+}
 static void cycle_repeat(void)   { repeat = (repeat + 1) % 3; save_settings(); }
+
+static void sleep_step(int dir) {
+    int count = (int)(sizeof sleep_opts / sizeof sleep_opts[0]);
+    sleep_mode = cycle_opt(sleep_opts, count, sleep_mode, dir);
+    if (sleep_mode < 0 && cur < 0) sleep_mode = cycle_opt(sleep_opts, count, sleep_mode, dir);
+    if (sleep_mode > 0) sleep_deadline = now_sec() + 60.0 * sleep_mode;
+}
+
+static void sleep_status(char *out, size_t cap) {
+    if (sleep_mode > 0) {
+        double left = sleep_deadline - now_sec();
+        int seconds = left > 0 ? (int)ceil(left) : 0;
+        snprintf(out, cap, "%d:%02d left", seconds / 60, seconds % 60);
+    } else snprintf(out, cap, "%s", sleep_mode < 0 ? "end of track" : "off");
+}
+
+static void sleep_tick(int finished, double now) {
+    if (sleep_mode > 0 && now >= sleep_deadline) {
+        sleep_mode = 0;
+        if (cur >= 0 && !paused && !finished) toggle_pause();
+        if (finished) { stop_child(); cur = -1; reader_open = 0; }
+        notice("Sleep timer ended");
+    } else if (sleep_mode < 0 && finished) {
+        sleep_mode = 0;
+        stop_child();
+        cur = -1;
+        reader_open = 0;
+        notice("Sleep timer ended - press Next to continue");
+    } else if (finished && !intentional) advance();
+    else if (sleep_mode < 0 && cur < 0) sleep_mode = 0;
+}
 
 #include "library.h"
 
@@ -3261,6 +3438,69 @@ static int sc_plot(int x, int y) {
     return cell;
 }
 
+#define SC_FFT 2048
+/* Left and right share one complex transform. Sum each mirror pair's power
+ * so a tone present in both channels still shows up if their phases differ. */
+static void sc_spectrum(double *power) {
+    static double window[SC_FFT], cosine[SC_FFT / 2], sine[SC_FFT / 2];
+    const double tau = 6.283185307179586;
+    if (!cosine[0]) {
+        for (int i = 0; i < SC_FFT; i++) window[i] = 0.5 - 0.5 * cos(tau * i / SC_FFT);
+        for (int i = 0; i < SC_FFT / 2; i++) {
+            cosine[i] = cos(tau * i / SC_FFT);
+            sine[i] = -sin(tau * i / SC_FFT);
+        }
+    }
+    double real[SC_FFT], imag[SC_FFT];
+    for (unsigned i = 0, j = 0; i < SC_FFT; i++) {
+        unsigned sample = sc_w - SC_FFT + i;
+        real[j] = sc_at(sample, 1) * window[i];
+        imag[j] = sc_at(sample, 2) * window[i];
+        for (unsigned bit = SC_FFT / 2; bit != 0; bit >>= 1)
+            if ((j ^= bit) & bit) break;
+    }
+    for (int span = 2; span <= SC_FFT; span *= 2) {
+        int half = span / 2, step = SC_FFT / span;
+        for (int base = 0; base < SC_FFT; base += span) for (int i = 0; i < half; i++) {
+            int a = base + i, b = a + half, angle = i * step;
+            double r = real[b] * cosine[angle] - imag[b] * sine[angle];
+            double im = real[b] * sine[angle] + imag[b] * cosine[angle];
+            real[b] = real[a] - r; imag[b] = imag[a] - im;
+            real[a] += r; imag[a] += im;
+        }
+    }
+    const double full = 32768.0 * SC_FFT / 4.0;
+    for (int i = 1; i < SC_FFT / 2; i++) {
+        int mirror = SC_FFT - i;
+        power[i] = (real[i] * real[i] + imag[i] * imag[i] +
+                    real[mirror] * real[mirror] + imag[mirror] * imag[mirror]) / (2 * full * full);
+    }
+}
+
+static void sc_spectrum_bars(void) {
+    if (sc_w < SC_FFT) return;
+    double power[SC_FFT / 2];
+    sc_spectrum(power);
+    const int edges[] = { 1, 2, 3, 4, 6, 8, 11, 15, 20, 27, 37, 50, 67, 91,
+                          123, 166, 225, 304, 411, 556, 752, 930 };
+    int bands = (int)(sizeof edges / sizeof edges[0]) - 1;
+    int bars = sc_cw < bands ? sc_cw : bands;
+    for (int i = 0; i < bars; i++) {
+        double peak = 0;
+        for (int k = edges[i * bands / bars]; k < edges[(i + 1) * bands / bars]; k++)
+            if (power[k] > peak) peak = power[k];
+        /* Fixed -60 to 0 dBFS scale; silence remains blank. */
+        if (peak <= 0.000001) continue;
+        double level = 1.0 + log10(peak) / 6.0;
+        int height = level >= 1.0 ? sc_ph : (int)(level * sc_ph + 0.5);
+        int dots = sc_blocks ? 1 : 2;
+        int from = i * sc_cw / bars * dots, to = (i + 1) * sc_cw / bars * dots;
+        if (to - from > dots) to -= dots;
+        for (int x = from; x < to; x++)
+            for (int y = sc_ph - height; y < sc_ph; y++) sc_plot(x, y);
+    }
+}
+
 /* one trace across the full width, inside the band [ytop, ytop + yh) */
 static void sc_trace(unsigned start, int n, int ch, int ytop, int yh, float gain, int color) {
     float half = (yh - 1) / 2.0f, mid = ytop + half;
@@ -3302,12 +3542,14 @@ static void scope_render(int cols, int h) {
     memset(sc_cells, 0, (size_t)cols * h);
     memset(sc_ccol, 0, (size_t)cols * h);
 
+    if (sc_mode == SC_SPECTRUM) { sc_spectrum_bars(); return; }
+
     int n = sc_span * SC_RATE / 1000;
     int have = sc_w > SC_RING ? SC_RING : (int)sc_w;
     if (have < n + 2) return;            /* decoder still catching up */
     unsigned start = sc_w - (unsigned)n;
 
-    if (sc_trig && sc_mode != 2) {       /* newest rising zero crossing */
+    if (sc_trig && sc_mode != SC_XY) {   /* newest rising zero crossing */
         int lim = have - n - 2;
         if (lim > 2048) lim = 2048;
         for (int k = 0; k < lim; k++) {
@@ -3339,8 +3581,8 @@ static void scope_render(int cols, int h) {
     }
     if (!sc_gain) gain = agc;
 
-    if (sc_mode == 0) sc_trace(start, n, 0, 0, sc_ph, gain, 0);
-    else if (sc_mode == 1) {
+    if (sc_mode == SC_WAVE) sc_trace(start, n, 0, 0, sc_ph, gain, 0);
+    else if (sc_mode == SC_STEREO) {
         int h2 = sc_ph / 2;
         sc_trace(start, n, 1, 0, h2, gain, 0);
         sc_trace(start, n, 2, h2, sc_ph - h2, gain, 1);
@@ -3751,7 +3993,7 @@ static void delete_selected(int index) {
         notice("Could not move the song to Trash");
         return;
     }
-    if (was_current) { cur=-1; paused=reader_open=0; }
+    if (was_current) { cur=-1; paused=reader_open=0; if (sleep_mode < 0) sleep_mode = 0; }
     forget_track(index);
     refresh_lists(1);
     save_cache();
@@ -3771,7 +4013,7 @@ static int pl_confirm = 0;               /* 1 = asking whether to delete it */
 
 /* is the next key text rather than a command? */
 static int typing_text(void) {
-    return searching || import_open || name_open || (tab == TAB_SETTINGS && editing == 2);
+    return queue_search || searching || import_open || name_open || (tab == TAB_SETTINGS && editing == 2);
 }
 
 /* the help line: "key what" pairs, as many as fit */
@@ -3790,6 +4032,57 @@ static void help_line(char *line, size_t cap, int cols, ...) {
     }
     emit(line, cap, o, RESET);
     va_end(ap);
+}
+
+static void plain_display(char *text) {
+    for (char *p = text; *p; p++) if ((unsigned char)*p < 32 || *p == 127) *p = ' ';
+}
+
+/* Wrap without losing the tail of a long path. Metadata is plain text. */
+static int draw_info(Delta *del, int rows, int cols) {
+    const Track *t = &tracks[info_track];
+    char title[1024], duration[24], number[24];
+    fmt_time(t->dur, duration, sizeof duration);
+    snprintf(number, sizeof number, "%d", t->trackno);
+    const char *labels[] = { "Title", "Artist", "Album", "Track", "Duration", "Path" };
+    const char *values[] = { disp_title(t, title, sizeof title), t->artist, t->album,
+                            t->trackno > 0 ? number : NULL, t->dur >= 0 ? duration : NULL, t->path };
+    char line[MAX_LINE], fitted[1024];
+    int row = 0, count = 0, width = cols > 2 ? cols - 2 : 1;
+    page_size = rows > 2 ? rows - 2 : 1;
+    emit(line, sizeof line, 0, AQUA_B "%s" RESET,
+         fit_text(" Track info", fitted, sizeof fitted, cols));
+    flush_line(del, row++, line);
+    for (size_t field = 0; field < sizeof values / sizeof values[0]; field++) {
+        char text[PATH_MAX + 32], shown[sizeof text];
+        snprintf(text, sizeof text, "%s: %s", labels[field], values[field] && *values[field] ? values[field] : "Unknown");
+        plain_display(text);
+        const char *p = visual_text(text, shown, sizeof shown);
+        while (*p) {
+            const char *start = p;
+            int cells = 0;
+            do {
+                unsigned cp;
+                int len = utf8_next(p, &cp), w = char_cells(cp);
+                if (p != start && (cells + w > width || p - start + len >= MAX_LINE - 20)) break;
+                p += len;
+                cells += w;
+            } while (*p);
+            if (count++ < info_top || row >= rows - 1) continue;
+            emit(line, sizeof line, 0, " %.*s", (int)(p - start), start);
+            flush_line(del, row++, line);
+        }
+    }
+    info_rows = count;
+    while (row < rows - 1) flush_line(del, row++, "");
+    if (row < rows) {
+        emit(line, sizeof line, 0, GRAY "%s" RESET,
+             fit_text(" Up/Down scroll   Esc back", fitted, sizeof fitted, cols));
+        flush_line(del, row++, line);
+    }
+    int last_top = count > page_size ? count - page_size : 0;
+    if (info_top > last_top) info_top = last_top;
+    return row;
 }
 
 static void draw(void) {
@@ -3836,23 +4129,25 @@ static void draw(void) {
     int lo = 0, row = 0;
 
     if (guide_open) {
-        char k1[20], k2[20], k3[20], k4[20], k5[20], lyric_help[160], list_help[160];
+        char k1[20], k2[20], k3[20], k4[20], k5[20], lyric_help[160], list_help[160], extra_help[160];
         snprintf(lyric_help, sizeof lyric_help, "  %s: show lyrics, when the song has any    %s: import an LRC for the selected song",
                  key_name(kb_key[KB_LYRICS], k1, sizeof k1), key_name(kb_key[KB_IMPORT], k2, sizeof k2));
         snprintf(list_help, sizeof list_help, "  %s: add to a playlist    %s: favorite    %s: play this next",
                  key_name(kb_key[KB_ADDTO], k3, sizeof k3), key_name(kb_key[KB_FAV], k4, sizeof k4),
                  key_name(kb_key[KB_PLAYNEXT], k5, sizeof k5));
+        snprintf(extra_help, sizeof extra_help, "  %s: search to queue    %s: track info",
+                 key_name(kb_key[KB_QUEUESEARCH], k1, sizeof k1), key_name(kb_key[KB_INFO], k2, sizeof k2));
         const char *guide[] = {
             "  AQUA GUIDE", "",
             "  Drag songs, folders or .m3u8 playlists onto this window to add them",
             "", "  Up / Down: choose a track    Enter: play    Space: pause",
             "  Left / Right: seek    N / B: next / previous    .: go to the playing song",
             "  Tab / Shift-Tab: browse tabs    /: search    O: sort    Shift-R: rescan folders",
-            list_help, lyric_help,
+            list_help, lyric_help, extra_help,
             "  Delete: move the selected song to Trash (asks first)",
             "  U: see the queue and reorder what is up next",
             "  In a playlist    X or Delete: take the song out    Shift-J / Shift-K: move it",
-            "  Settings: more music folders, colors, keybinds",
+            "  Settings: music folders, colors, keybinds, sleep timer",
             "", "  Press Enter or Esc to continue. ? opens this guide again."
         };
         for (size_t i = 0; i < sizeof guide / sizeof guide[0] && row < rows; i++) {
@@ -3861,6 +4156,48 @@ static void draw(void) {
             flush_line(&del, row++, line);
         }
         while (row < rows) { line[0] = 0; flush_line(&del, row++, line); }
+        goto publish;
+    }
+
+    if (info_track >= 0) {
+        if (rows > MAX_FRAME_LINES) rows = MAX_FRAME_LINES;
+        row = draw_info(&del, rows, cols);
+        goto publish;
+    }
+
+    if (queue_search) {
+        if (rows > MAX_FRAME_LINES) rows = MAX_FRAME_LINES;
+        page_size = rows > 3 ? rows - 3 : 1;
+        int last_top = nqueue_matches > page_size ? nqueue_matches - page_size : 0;
+        if (queue_search_top > last_top) queue_search_top = last_top;
+        char header_text[128], fitted[2048], shown[2048];
+        snprintf(header_text, sizeof header_text, " Search to queue: %d matches", nqueue_matches);
+        emit(line, sizeof line, 0, AQUA_B "%s" RESET, fit_text(header_text, fitted, sizeof fitted, cols));
+        flush_line(&del, row++, line);
+        if (row < rows) {
+            visual_text(queue_query[0] ? queue_query : "Type a title, artist, album or filename", shown, sizeof shown);
+            emit(line, sizeof line, 0, AQUA "/ " WHITE "%s" RESET,
+                 fit_text(shown, fitted, sizeof fitted, cols - 2));
+            flush_line(&del, row++, line);
+        }
+        while (row < rows - 1) {
+            int i = queue_search_top + row - 2;
+            line[0] = 0;
+            if (i < nqueue_matches) {
+                char title[1024], item[2048];
+                const Track *t = &tracks[queue_matches[i]];
+                snprintf(item, sizeof item, "%s%s%s", disp_title(t, title, sizeof title),
+                         t->artist && *t->artist ? " - " : "", t->artist ? t->artist : "");
+                plain_display(item);
+                emit(line, sizeof line, 0, "  %s", fit_text(visual_text(item, shown, sizeof shown), fitted, sizeof fitted, cols - 2));
+            }
+            flush_line(&del, row++, line);
+        }
+        if (row < rows) {
+            emit(line, sizeof line, 0, GRAY "%s" RESET,
+                 fit_text(" Enter append matches   Up/Down scroll   Esc cancel", fitted, sizeof fitted, cols));
+            flush_line(&del, row++, line);
+        }
         goto publish;
     }
 
@@ -4025,13 +4362,15 @@ static void draw(void) {
     else if (settings)
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "Settings%s" AQUA "%s" RESET, *set_msg ? "   " : "", set_msg);
+    else if (scope && sc_mode == SC_SPECTRUM)
+        lo = emit(line, sizeof line, 0, "  " AQUA "Spectrum" DGRAY "   20 Hz - 20 kHz   -60 to 0 dBFS" RESET);
     else if (scope) {
         char gb[16];
         if (sc_gain) snprintf(gb, sizeof gb, "%dx", sc_gain); else snprintf(gb, sizeof gb, "auto");
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "Oscilloscope   " AQUA "%s" DGRAY "   %d ms   gain %s%s" RESET,
             sc_mode_names[sc_mode], sc_span, gb,
-            sc_mode == 2 ? (sc_xyview ? "   wide" : "   L/R") : sc_trig ? "   triggered" : "");
+            sc_mode == SC_XY ? (sc_xyview ? "   wide" : "   L/R") : sc_trig ? "   triggered" : "");
     }
     else if (searching)
         lo = emit(line, sizeof line, 0,
@@ -4170,7 +4509,7 @@ static void draw(void) {
             }
             if (r < nset) {
                 int id = set_vis[r];             /* which setting this line shows */
-                char vbuf[16] = "";
+                char vbuf[24] = "";
                 const char *val = vbuf;
                 if (row_color(id))            val = row_color(id)->code;
                 else if (id == SET_EXP_SCOPE) val = scope_on ? "on" : "off";
@@ -4187,6 +4526,7 @@ static void draw(void) {
                 else if (id == SET_SC_SMOOTH) val = sc_smooth_names[sc_smooth];
                 else if (id == SET_SC_XYVIEW) val = sc_xyview_names[sc_xyview];
                 else if (id == SET_CROSSFADE) { if (xfade > 0) snprintf(vbuf, sizeof vbuf, "%ds", xfade); else val = "off"; }
+                else if (id == SET_SLEEP)      sleep_status(vbuf, sizeof vbuf);
                 else if (id == SET_KEYBINDS)  val = "edit";
                 else if (id == SET_GUIDE)     val = "open";
                 if (id == SET_MUSIC) {               /* a path gets the rest of the line */
@@ -4209,15 +4549,17 @@ static void draw(void) {
                     flush_line(&del, row++, line);
                     continue;
                 }
-                int nw = cols - 13;
+                int val_width = (int)strlen(val);
+                if (val_width < 7) val_width = 7;
+                int nw = cols - val_width - 6;
                 if (nw < 8) nw = 8;
                 if (r == setsel)
                     lo = emit(line, sizeof line, 0,
-                        INVAQ " %-*.*s %7s " RESET, nw, nw, set_names[id], val);
+                         INVAQ " %-*.*s %*s " RESET, nw, nw, set_names[id], val_width, val);
                 else
                     lo = emit(line, sizeof line, 0,
-                        " " WHITE "%-*.*s" RESET " %s%7s" RESET,
-                        nw, nw, set_names[id], (id == SET_ACCENT) ? AQUA : GRAY, val);
+                         " " WHITE "%-*.*s" RESET " %s%*s" RESET,
+                         nw, nw, set_names[id], (id == SET_ACCENT) ? AQUA : GRAY, val_width, val);
             } else if (r == nset + 1)
                 lo = emit(line, sizeof line, 0,
                     "  " DGRAY "Color codes: hex #rrggbb, 0-255 (256-color palette), or \"default\"" RESET);
@@ -4249,7 +4591,8 @@ static void draw(void) {
                                   tab == TAB_FOLDERS ? "No folders." :
                                   tab == TAB_PLAYLISTS ? "No playlists yet. Press c to create one, or a on any song."
                                                        : "No albums.")
-                    : tab == TAB_PLAYLISTS ? "This playlist is empty. Drop songs here, or press a on a song in any other tab."
+                     : tab == TAB_PLAYLISTS ? (cur_album && !*cur_album ? "No recently played tracks."
+                             : "This playlist is empty. Drop songs here, or press a on a song in any other tab.")
                                            : "No music here yet. Drag songs or a folder onto this window to add them.");
             else {
                 lo = 0;
@@ -4263,7 +4606,8 @@ static void draw(void) {
             int ai = alview[r];
             const char *an = albums[ai];
             char album_text[1024];
-            const char *shown_album = visual_text(*an ? group_label(an) : "(unknown)",
+            const char *label = group_label(an);
+            const char *shown_album = visual_text(*label ? label : "(unknown)",
                                                   album_text, sizeof album_text);
             char cbuf[24];
             snprintf(cbuf, sizeof cbuf, "%d \xE2\x99\xAA", album_n[ai]);
@@ -4334,11 +4678,16 @@ static void draw(void) {
     flush_line(&del, row++, line);
 
     char next_up[32] = "";
+    char timer[40] = "", timer_status[24];
     if (nupnext) snprintf(next_up, sizeof next_up, "   Up next: %d", nupnext);
-    emit(line, sizeof line, 0, "  %sShuffle: %s" RESET "   %sRepeat: %s" RESET "   " GRAY "Volume: %d%%" AQUA "%s" RESET,
+    if (sleep_mode) {
+        sleep_status(timer_status, sizeof timer_status);
+        snprintf(timer, sizeof timer, "   Sleep: %s", timer_status);
+    }
+    emit(line, sizeof line, 0, "  %sShuffle: %s" RESET "   %sRepeat: %s" RESET "   " GRAY "Volume: %d%%" AQUA "%s%s" RESET,
          shuffle ? AQUA : GRAY, shuffle ? "on" : "off",
          repeat != REP_OFF ? AQUA : GRAY,
-         repeat == REP_ONE ? "one" : repeat == REP_ALL ? "all" : "off", volume, next_up);
+         repeat == REP_ONE ? "one" : repeat == REP_ALL ? "all" : "off", volume, next_up, timer);
     flush_line(&del, row++, line);
 
     if (cur >= 0) {
@@ -4440,20 +4789,25 @@ static void draw(void) {
             DGRAY "\xE2\x87\xA5" GRAY " tabs  " DGRAY "q" GRAY " quit" RESET);
     else if (scope)
         lo = emit(line, sizeof line, 0,
-            "  " DGRAY "m" GRAY " mode  " DGRAY "\xE2\x86\x91\xE2\x86\x93" GRAY " time span  "
+            "  " DGRAY "m" GRAY " mode  %s"
             DGRAY "space" GRAY " play  " DGRAY "n/b" GRAY " next/prev  "
             DGRAY "\xE2\x86\x90\xE2\x86\x92" GRAY " seek  " DGRAY "-/+" GRAY " vol %d%%  "
-            DGRAY "\xE2\x87\xA5" GRAY " tabs  " DGRAY "q" GRAY " quit" RESET, volume);
+            DGRAY "\xE2\x87\xA5" GRAY " tabs  " DGRAY "q" GRAY " quit" RESET,
+            sc_mode == SC_SPECTRUM ? "" : DGRAY "\xE2\x86\x91\xE2\x86\x93" GRAY " time span  ", volume);
     else if (searching)
         lo = emit(line, sizeof line, 0,
             "  " DGRAY "type to filter   " DGRAY "\xE2\x86\xB5" GRAY " keep  "
             DGRAY "esc" GRAY " clear  " DGRAY "\xE2\x86\x91\xE2\x86\x93" GRAY " move" RESET);
+    else if (album_list && tab == TAB_PLAYLISTS && alsel < nalview && alview[alsel] == npls)
+        help_line(line, sizeof line, cols, ENTER, "open history", "/", "search", "c", "create playlist", "?", "help", NULL);
     else if (album_list && tab == TAB_PLAYLISTS)
         help_line(line, sizeof line, cols, ENTER, "open", "c", "create", "e", "rename", "x", "delete",
                   lyr, "lyrics", "\xE2\x87\xA5", "tabs", "/", "search", "?", "help", "q", "quit", NULL);
     else if (album_list)
         help_line(line, sizeof line, cols, ENTER, "open", add, "add to playlist", lyr, "lyrics",
                   "\xE2\x87\xA5", "tabs", "/", "search", "?", "help", "q", "quit", NULL);
+    else if (tab == TAB_PLAYLISTS && cur_album && !*cur_album)
+        help_line(line, sizeof line, cols, ENTER, "play", "/", "search", favk, "favorite", "esc", "back", NULL);
     else if (tab == TAB_PLAYLISTS)
         help_line(line, sizeof line, cols, ENTER, "play", "x", "take out", "J/K", "move song", favk, "favorite",
                   lyr, "lyrics", "esc", "back", "?", "help", "q", "quit", NULL);
@@ -4874,7 +5228,7 @@ static void common_key(int k) {
     switch (k) {
         case ' ': case 'p':
             if (cur >= 0) toggle_pause();
-            else if (on_track_list()) play_selected();
+            else if (on_track_list() && !q_batch) play_selected();
             else next_track();
             break;
         case 'n': next_track(); break;
@@ -4894,6 +5248,15 @@ static void common_key(int k) {
         case 'R': library_rescan(); break;
         case '?': guide_open = 1; break;
         case 'u': queue_open = 1; qsel = 0; force_full = 1; break;
+        case 'Q':
+            queue_search = 1; queue_query_len = queue_search_top = nqueue_matches = 0;
+            queue_query[0] = '\0'; force_full = 1;
+            break;
+        case 't':
+            info_track = on_track_list() && sel < nview ? view[sel] : cur;
+            if (info_track >= 0) { info_top = 0; force_full = 1; }
+            else notice("Select a track first");
+            break;
         case '\t': switch_tab(tab_step(1)); break;
         case KEY_BTAB: switch_tab(tab_step(-1)); break;
         case '1': case '2': case '3': case '4': case '5': case '6': case '7':
@@ -5005,6 +5368,11 @@ static void color_key(int k) {                       /* typing a colour code (va
 static void settings_key(int k) {
     if (move_key(k, &setsel, nset, 1)) return;
     int row = set_row();
+    if (row == SET_SLEEP && (k == '\r' || k == '\n' || k == KEY_RIGHT || k == KEY_LEFT)) {
+        sleep_step(k == KEY_LEFT ? -1 : 1);
+        set_msg = "";
+        return;
+    }
     switch (k) {
         case '\r': case '\n': case KEY_RIGHT:
             set_msg = "";
@@ -5024,9 +5392,13 @@ static void settings_key(int k) {
 
 static void scope_key(int k) {
     switch (k) {
-        case 'm': sc_mode = (sc_mode + 1) % 3; save_settings(); break;
-        case KEY_UP: case 'k':   sc_span = cycle_opt(sc_span_opts, 5, sc_span, 1);  save_settings(); break;
-        case KEY_DOWN: case 'j': sc_span = cycle_opt(sc_span_opts, 5, sc_span, -1); save_settings(); break;
+        case 'm': sc_mode = (sc_mode + 1) % SC_MODE_COUNT; save_settings(); break;
+        case KEY_UP: case 'k': case KEY_DOWN: case 'j':
+            if (sc_mode != SC_SPECTRUM) {
+                sc_span = cycle_opt(sc_span_opts, 5, sc_span, k == KEY_UP || k == 'k' ? 1 : -1);
+                save_settings();
+            }
+            break;
         case KEY_RIGHT: seek(seek_step); break;
         case KEY_LEFT: seek(-seek_step); break;
         default: common_key(k);
@@ -5076,8 +5448,8 @@ static void album_list_key(int k) {
             }
             break;
         case 'c': if (lists) name_start(NAME_NEW, ""); break;
-        case 'e': if (lists && at >= 0) { pl_target = at; name_start(NAME_RENAME, pls[at].name); } break;
-        case 'x': case KEY_DELETE: if (lists && at >= 0) { pl_target = at; pl_confirm = 1; } break;
+        case 'e': if (lists && at >= 0 && at < npls) { pl_target = at; name_start(NAME_RENAME, pls[at].name); } break;
+        case 'x': case KEY_DELETE: if (lists && at >= 0 && at < npls) { pl_target = at; pl_confirm = 1; } break;
         default: common_key(k);
     }
 }
@@ -5136,10 +5508,11 @@ static void queue_key(int k) {
             break;
         case 'x': case KEY_DELETE: if (qsel < n) queue_remove(qsel); break;
         case 'N': if (qsel < n) toggle_upnext(queue_item(qsel)); break;
+        case 't': if (qsel < n) { info_track = queue_item(qsel); info_top = 0; force_full = 1; } break;
         case 'J': case 'K': qsel = queue_move(qsel, k == 'J' ? 1 : -1); break;
         case 27: case 'q': case 'u': queue_open = 0; force_full = 1; break;
         case ' ': case 'p': case 'n': case 'b': case '-': case '_': case '+': case '=':
-        case 's': case 'r': case 3:
+        case 's': case 'r': case 'Q': case 3:
             common_key(k); break;
     }
 }
@@ -5169,6 +5542,7 @@ static void handle_key(int k) {
         if (guide_open) { guide_open = 0; save_settings(); }
         reader_open = 0;                             /* show what became of it */
         queue_open = 0;
+        info_track = -1;
         handle_drop(paste_buf);
         force_full = 1;
         return;
@@ -5228,6 +5602,29 @@ static void handle_key(int k) {
         else if (k == 27 || k == 'q') pick_open = 0;
         else if (k == 'c' || ((k == '\r' || k == '\n') && picksel == npls)) name_start(NAME_NEW_PICK, "");
         else if (k == '\r' || k == '\n') pick_finish(picksel);
+        return;
+    }
+    if (info_track >= 0) {
+        int key = kb_translate(k);
+        if (k == 3) quit_aqua();
+        else if (k == 27 || key == 't' || key == 'q') { info_track = -1; force_full = 1; }
+        else move_key(key, &info_top, info_rows >= page_size ? info_rows - page_size + 1 : 1, 1);
+        return;
+    }
+    if (queue_search) {
+        int offsets = nqueue_matches >= page_size ? nqueue_matches - page_size + 1 : 1;
+        if (k == 3) quit_aqua();
+        else if (k == 27) { queue_search = 0; force_full = 1; }
+        else if (k == '\r' || k == '\n') {
+            if (nqueue_matches) {
+                int added = append_queue_matches();
+                queue_open = 0; queue_search = 0; force_full = 1;
+                notice("Added %d track%s to the queue", added, added == 1 ? "" : "s");
+            }
+        } else if (!move_key(k, &queue_search_top, offsets, 0) && text_edit(queue_query, sizeof queue_query, &queue_query_len, k, 0)) {
+            queue_search_top = 0;
+            find_queue_matches();
+        }
         return;
     }
     if (queue_open) { queue_key(kb_translate(k)); return; }
@@ -5330,6 +5727,7 @@ int main(int argc, char **argv) {
     startup_folders(dirs, ndirs, nfiles && !ndirs);
     added_load();
     pl_load_all();
+    recent_load();
     library_meta();
 
     srand((unsigned)time(NULL) ^ (unsigned)(now_sec() * 1e6));
@@ -5361,9 +5759,8 @@ int main(int argc, char **argv) {
     while (running && !g_stop && !instance_quit_requested()) {
         media_keys_poll();
         /* reap a naturally-finished track -> advance */
-        if (child_finished()) {
-            if (!intentional) advance();
-        }
+        int finished = child_finished();
+        sleep_tick(finished, now_sec());
         crossfade_tick();
 
         volume_tick();   /* live-volume retries, debounced restarts, fades */

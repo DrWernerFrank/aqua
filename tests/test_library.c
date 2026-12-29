@@ -62,6 +62,7 @@ static void setup(void) {
     snprintf(settings_file, sizeof settings_file, "%s", in_root("settings"));
     snprintf(added_file, sizeof added_file, "%s", in_root("added.m3u8"));
     snprintf(playlist_dir, sizeof playlist_dir, "%s", in_root("playlists"));
+    snprintf(recent_file, sizeof recent_file, "%s", in_root("recent.tsv"));
 }
 
 /* what a restart does, without the terminal */
@@ -69,8 +70,10 @@ static void restart(const char *arg) {
     while (npls) pl_free(0);
     while (nfolders) free(folders[--nfolders].path);
     ntracks = nview = nqueue = nupnext = 0;
+    nrecent = queue_search = queue_open = sleep_mode = 0;
+    info_track = -1;
     cur = q_last = -1; sel = 0; tab = TAB_TRACKS; in_album = 0;
-    searching = q_loose = 0; clear_query();
+    queue_fresh(); searching = q_loose = 0; clear_query();
     folders_override = 0; music_from[0] = launch_arg[0] = '\0';
     path_index(0);
     memset(&queue_src, 0, sizeof queue_src);
@@ -82,6 +85,7 @@ static void restart(const char *arg) {
     startup_folders(dirs, arg != NULL, 0);
     added_load();
     pl_load_all();
+    recent_load();
     library_meta();
     for (int i = 0; i < ntracks; i++) tracks[i].probed = 1;      /* leave ffprobe out of it */
     rebuild_view();
@@ -735,6 +739,104 @@ static void test_playback_fixes(void) {
     cur = q_last = -1; nupnext = 0;
 }
 
+static void test_new_features(void) {
+    open_fix(0);
+    int original[4]; memcpy(original, queue, sizeof original);
+    int rock2 = track("mix/rock/rock 2.mp3"), rock3 = track("mix/rock/rock 3.mp3");
+    keys("Qrock");
+    CHECK(queue_search && nqueue_matches == 3 && !memcmp(original, queue, sizeof original));
+    keys(ESC);
+    CHECK(!queue_search && nqueue == 4);
+    keys("Qrock\r");
+    CHECK(!queue_search && !queue_open && nqueue == 6 && !memcmp(original, queue, sizeof original));
+    CHECK(queue[4] == rock2 && queue[5] == rock3 && cur == original[0]);
+    keys("Qrock\r");
+    CHECK(nqueue == 6);
+    keys("1/jazz"); keys(ESC);
+    refresh_lists(1);
+    CHECK(nqueue == 6 && queue[4] == rock2 && queue[5] == rock3);
+    keys("u"); qsel = queue_len() - 1;
+    keys("t"); CHECK(info_track == rock3); keys(ESC);
+    CHECK(queue_open && info_track < 0);
+    keys("x"); refresh_lists(1);
+    CHECK(queue_pos(rock3) < 0 && queue_pos(rock2) >= 0);
+    keys(ESC);
+    int played = cur, generation = play_gen;
+    select_in_view(rock2); keys("t");
+    CHECK(info_track == rock2 && cur == played && play_gen == generation);
+    keys(ESC);
+    play_and_follow(rock2);
+    CHECK(nrecent >= 2 && recent[0] == rock2 && recent[1] == played);
+    seek(10);
+    CHECK(nrecent >= 2 && recent[0] == rock2 && recent[1] == played);
+
+    stop_child(); restart(in_root("mix")); guide_open = 0;
+    open_in('5', "Recently Played");
+    rock2 = track("mix/rock/rock 2.mp3");
+    CHECK(in_album && cur_album && !*cur_album && nview >= 2 && view[0] == rock2);
+    keys("/rock 2\r");
+    CHECK(cur == rock2 && nview == 1);
+    stop_child(); cur = q_last = -1;
+    keys("1Qrock\r");
+    CHECK(nqueue == 3 && q_batch && cur == -1);
+    keys(" "); CHECK_STR(playing(), "rock 1");
+    for (int i = 0; i < RECENT_LIMIT + 5; i++) {
+        char name[32]; snprintf(name, sizeof name, "history-%d.mp3", i);
+        cur = track_for_path(in_root(name));
+        tracks[cur].flags &= ~TF_GONE;
+        remember_play(cur);
+    }
+    CHECK(nrecent == RECENT_LIMIT && recent[0] == cur);
+    stop_child(); restart(in_root("mix"));
+    CHECK(nrecent == RECENT_LIMIT && recent[0] == track("history-54.mp3"));
+    CHECK(recent[RECENT_LIMIT - 1] == track("history-5.mp3"));
+    forget_track(recent[0]);
+    CHECK(nrecent == RECENT_LIMIT - 1 && recent[0] == track("history-53.mp3"));
+
+    open_fix(0);
+    xfade = 2; repeat = REP_ONE;
+    switch_tab(TAB_SETTINGS);
+    for (setsel = 0; setsel < nset - 1 && set_row() != SET_SLEEP; setsel++) { }
+    keys("\r");
+    CHECK(sleep_mode == -1 && !has_next());
+    tracks[cur].dur = 100; base_elapsed = 99; t_start_sec = now_sec();
+    crossfade_tick(); CHECK(cur == queue[0]);
+    sleep_tick(1, now_sec());
+    CHECK(!sleep_mode && cur < 0 && queue_from() == 1);
+    next_track(); CHECK_STR(playing(), "jazz 2");
+    keys("\r\r");
+    CHECK(sleep_mode == 15 && sleep_deadline > now_sec());
+    sleep_tick(0, sleep_deadline);
+    CHECK(!sleep_mode && paused && cur >= 0);
+    stop_child(); xfade = 0; repeat = REP_OFF;
+
+    short samples[SC_FFT * 2];
+    for (int i = 0; i < SC_FFT; i++) {
+        samples[2 * i] = (short)(25000 * sin(6.283185307179586 * 46 * i / SC_FFT));
+        samples[2 * i + 1] = (short)-samples[2 * i];        /* opposite phase must still show */
+    }
+    sc_w = SC_RING - 10;
+    sc_push(samples, SC_FFT);
+    double power[SC_FFT / 2];
+    sc_spectrum(power);
+    CHECK(power[46] > 0.5 && power[20] < 0.000001 && power[100] < 0.000001);
+    sc_mode = SC_SPECTRUM;
+    for (sc_blocks = 0; sc_blocks <= 1; sc_blocks++) {
+        scope_render(64, 10);
+        int lit = 0;
+        for (int i = 0; i < 640; i++) lit += sc_cells[i] != 0;
+        CHECK(lit > 0 && lit < 320);
+    }
+    memset(samples, 0, sizeof samples);
+    sc_push(samples, SC_FFT);
+    scope_render(64, 10);
+    int lit = 0;
+    for (int i = 0; i < 640; i++) lit += sc_cells[i] != 0;
+    CHECK(!lit);
+    save_settings(); sc_mode = SC_WAVE; load_settings(); CHECK(sc_mode == SC_SPECTRUM);
+    probe_cancel(&lyric_probe);
+}
+
 int main(int argc, char **argv) {
     (void)argv;
     if (argc > 1) {                                   /* started as ffplay or ffprobe: see stand_ins() */
@@ -754,6 +856,7 @@ int main(int argc, char **argv) {
     test_playback_fixes();
     test_cache();
     test_text();
+    test_new_features();
 #ifdef _WIN32
     char cmd[PATH_MAX + 32];
     snprintf(cmd, sizeof cmd, "rmdir /s /q \"%.3000s\"", root);

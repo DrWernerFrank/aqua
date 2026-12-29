@@ -58,6 +58,10 @@ Windows, — it shells out to **ffplay** for audio and uses
 - **Custom keybinds** — every action can be moved to a key of your choosing,
   on both platforms; the built-in aliases keep working
 - **Search** across title, artist, album and filename
+- **Search to queue** (`Shift-Q`): preview library-wide matches, then append them to the queue
+- **Track info** (`t`): title, artist, album, track number, duration and full path
+- **Recently Played**: the last 50 distinct tracks, saved locally under Playlists
+- **Sleep timer**: pause after 15, 30 or 60 minutes, or stop when the playing track ends
 - **Flicker-free UI** — the screen is repainted as a diff (only the lines
   that changed, wrapped in synchronized updates), so an idle display emits
   nothing at all: no full-screen redraws, no flashing while tracks play
@@ -232,6 +236,8 @@ rescans the folders for new and deleted files.
 | `←` / `→`      | seek back / forward (5s; see Settings) |
 | `-` / `+`      | volume down / up        |
 | `/`            | search / filter         |
+| `Shift-Q`      | preview library-wide matches; `Enter` appends them to the queue |
+| `t`            | show track info for the highlighted song; `Esc` goes back |
 | `Tab` / `Shift-Tab` | next / previous tab  |
 | `1`-`6`        | jump straight to a tab (`1`-`7` with the Scope tab on) |
 | `s`            | toggle shuffle          |
@@ -281,6 +287,8 @@ Playlists are `.m3u8` files in `~/.config/aqua/playlists` on Linux and
 files put there show up in aqua. A song whose file is missing (say, on a drive
 that isn't connected) keeps its place and is marked `gone`.
 
+**Recently Played** is a built-in list under Playlists. It shows the last 50 distinct tracks, newest first. Search it with `/` or press `Enter` on a track to replay it. History stays on this device and survives restarts.
+
 ### Scope (experimental)
 
 **Off by default.** To turn it on, open Settings, move to **Experimental:
@@ -289,7 +297,7 @@ and its options are added to the Settings list. Switching it off (or **Reset
 all settings**) removes both again. Experimental features may still change.
 
 An oscilloscope for the playing track, drawn in braille dots (two by four
-per character cell). `m` cycles the mode, `↑`/`↓` change the time span, and
+per character cell). `m` cycles the mode, `↑`/`↓` change the time span for Wave, Stereo and X-Y, and
 the playback keys (`Space`, `n`/`b`, `←`/`→`, `-`/`+`, `s`, `r`) work as in a
 track list.
 
@@ -298,6 +306,7 @@ track list.
 | **Wave** | left + right mixed into one trace |
 | **Stereo** | left channel on top, right channel below |
 | **X-Y** | left across, right up — a Lissajous / stereo-field picture |
+| **Spectrum** | frequency bands from about 20 Hz to 20 kHz, left to right, on a fixed −60 to 0 dBFS scale |
 
 X-Y redraws the last stretch of signal every frame as one smooth curve (a
 spline through the samples), the newest part in the X color and the older tail
@@ -331,7 +340,7 @@ The last tab. `↑↓` pick a row, `Enter` changes it, `←`/`→` step option r
 | **Volume step** | how much `-`/`+` change: 1 / 2 / 5 / 10 % |
 | **Start on tab** | the tab aqua opens on: Tracks, Albums, Folders, Artists or Playlists |
 | **Experimental: oscilloscope** | `off` by default; `on` adds the Scope tab and the Scope rows below |
-| **Scope mode** | Wave / Stereo / X-Y (also `m` in the Scope tab) |
+| **Scope mode** | Wave / Stereo / X-Y / Spectrum (also `m` in the Scope tab) |
 | **Scope time span** | how much time fits across the screen (in X-Y: how long a stretch is drawn, never less than two frames): 10 / 20 / 50 / 100 / 200 ms |
 | **Scope gain** | `auto` scales the trace to fill the screen; or a fixed 1x / 2x / 4x / 8x |
 | **Scope trigger** | `on` starts each sweep at a rising zero crossing so the wave holds still |
@@ -343,6 +352,7 @@ The last tab. `↑↓` pick a row, `Enter` changes it, `←`/`→` step option r
 | **Scope X color (left)** | color code for the wave, the left channel in Stereo, and the newest part of the X-Y curve; `default` follows the accent |
 | **Scope Y color (right)** | color code for the right channel in Stereo and the X-Y tail; `default` follows the accent |
 | **Crossfade** | `off`, or 1 / 2 / 3 / 5 / 8 / 10 seconds: the next track starts over the end of the current one. Tracks of unknown length or shorter than twice the setting are not crossfaded |
+| **Sleep timer** | `off`, `end of track`, 15, 30 or 60 minutes. `Enter` or `←`/`→` cycles options. Timed modes pause playback; `end of track` stops before repeat, crossfade or auto-advance and is canceled if you change tracks manually. The timer resets when Aqua closes. |
 | **Custom keybinds** | `Enter` opens the keybind editor |
 | **Reset all settings** | back to the defaults above (the music folders are kept) |
 
@@ -385,6 +395,8 @@ whole list.
 the search, next/prev go on in the list you are looking at - all tracks, or the
 album, folder or playlist you open - and from then on stay with that list.
 `Esc` puts the highlight on the playing song.
+
+**To build a queue instead**, press `Shift-Q` from any tab or the queue. Type a search to preview matches across the entire library. `Enter` appends matches not already queued, in Tracks sort order, without interrupting playback. `Esc` cancels. Before playback starts, the first confirmed search creates the queue; press `Space` to start it or `u` to inspect it.
 
 ### Crossfade
 

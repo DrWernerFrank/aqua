@@ -171,6 +171,13 @@ static void fix_index(int *v, int gone) {
 
 static void forget_track(int index) {
     int added = tracks[index].flags & TF_ADDED;
+    int old_recent = nrecent, kept = 0;
+    for (int i = 0; i < old_recent; i++) {
+        if (recent[i] == index) continue;
+        fix_index(&recent[i], index);
+        recent[kept++] = recent[i];
+    }
+    nrecent = kept;
     char touched[64];                    /* playlists to write; more than this just all get written */
     memset(touched, 0, sizeof touched);
     for (int p = 0; p < npls; p++) {
@@ -190,6 +197,7 @@ static void forget_track(int index) {
     ntracks--;
     memmove(tracks + index, tracks + index + 1, (size_t)(ntracks - index) * sizeof *tracks);
     fix_index(&cur, index);
+    fix_index(&info_track, index);
     fix_index(&q_last, index);
     for (int i = 0; i < nupnext; i++) fix_index(&upnext[i], index);
     for (int i = 0; i < nqueue; i++) fix_index(&queue[i], index);
@@ -200,6 +208,7 @@ static void forget_track(int index) {
     nview = 0;                           /* rebuilt by the caller */
     for (int p = 0; p < npls; p++) if (p >= (int)sizeof touched || touched[p]) pl_save(&pls[p]);
     if (added) added_save();
+    if (nrecent != old_recent) recent_save();
 }
 
 /* ---- drag and drop ----
